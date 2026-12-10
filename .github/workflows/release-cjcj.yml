@@ -25,22 +25,18 @@ jobs:
         include:
           - platform: linux-x64
             runner: ubuntu-24.04
-            target: x86_64-unknown-linux-musl
+            targets: x86_64-unknown-linux-musl
             container: '{"image": "messense/rust-musl-cross:x86_64-musl"}'
           - platform: linux-aarch64
             runner: ubuntu-24.04-arm
-            target: aarch64-unknown-linux-musl
+            targets: aarch64-unknown-linux-musl
             container: '{"image": "messense/rust-musl-cross:aarch64-musl"}'
-          - platform: darwin-arm64
-            runner: macos-15-intel
-            target: aarch64-apple-darwin
-            cross: true
-          - platform: darwin-x64
-            runner: macos-15-intel
-            target: x86_64-apple-darwin
+          - platform: darwin
+            runner: macos-14
+            targets: aarch64-apple-darwin x86_64-apple-darwin
           - platform: windows-x64
             runner: windows-2025
-            target: x86_64-pc-windows-msvc
+            targets: x86_64-pc-windows-msvc
             rustflags: -Ctarget-feature=+crt-static
     runs-on: ${{ matrix.runner }}
     container: ${{ fromJSON(matrix.container || '{"image":null}') }}
@@ -49,8 +45,7 @@ jobs:
         shell: bash
     env:
       RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
-      RUST_TARGET: ${{ matrix.target }}
-      CROSS_BUILD: ${{ matrix.cross || '' }}
+      RUST_TARGETS: ${{ matrix.targets }}
       CARGO_TARGET_DIR: target
     steps:
       - name: Validate tag
@@ -66,39 +61,52 @@ jobs:
           ref: refs/tags/${{ env.RELEASE_TAG }}
           persist-credentials: false
 
-      - name: Install Rust target
+      - name: Install Rust targets
         if: ${{ !matrix.container }}
         run: |
           rustup toolchain install stable --profile minimal
           rustup override set stable
-          rustup target add "$RUST_TARGET"
+          for target in $RUST_TARGETS; do
+            rustup target add "$target"
+          done
 
       - name: Build sccache
         env:
           RUSTFLAGS: ${{ matrix.rustflags }}
           MACOSX_DEPLOYMENT_TARGET: '11.0'
-        run: cargo build --locked --release --bin sccache --target "$RUST_TARGET"
+        run: |
+          for target in $RUST_TARGETS; do
+            cargo build --locked --release --bin sccache --target "$target"
+          done
 
       - name: Package sccache
         run: |
           binary=sccache
           if [[ "$RUNNER_OS" == Windows ]]; then binary=sccache.exe; fi
-          package="sccache-$RELEASE_TAG-$RUST_TARGET"
-          mkdir -p "package/$package" assets
-          cp "$CARGO_TARGET_DIR/$RUST_TARGET/release/$binary" "package/$package/"
-          cp README.md LICENSE "package/$package/"
-          chmod +x "package/$package/$binary"
-          if [[ "$CROSS_BUILD" == true ]]; then
-            archs="$(lipo -archs "package/$package/$binary")"
-            test "$archs" = arm64
-            otool -L "package/$package/$binary"
-          else
-            "package/$package/$binary" --version
-          fi
-          tar -C package -czf "assets/$package.tar.gz" "$package"
-          if [[ "$RUNNER_OS" == Windows ]]; then
-            python -m zipfile -c "assets/$package.zip" "package/$package"
-          fi
+          mkdir -p assets
+          for target in $RUST_TARGETS; do
+            package="sccache-$RELEASE_TAG-$target"
+            mkdir -p "package/$package"
+            cp "$CARGO_TARGET_DIR/$target/release/$binary" "package/$package/"
+            cp README.md LICENSE "package/$package/"
+            chmod +x "package/$package/$binary"
+            if [[ "$RUNNER_OS" == macOS ]]; then
+              expected_arch=arm64
+              if [[ "$target" == x86_64-apple-darwin ]]; then expected_arch=x86_64; fi
+              archs="$(lipo -archs "package/$package/$binary")"
+              test "$archs" = "$expected_arch"
+              otool -L "package/$package/$binary"
+              if [[ "$target" == aarch64-apple-darwin ]]; then
+                "package/$package/$binary" --version
+              fi
+            else
+              "package/$package/$binary" --version
+            fi
+            tar -C package -czf "assets/$package.tar.gz" "$package"
+            if [[ "$RUNNER_OS" == Windows ]]; then
+              python -m zipfile -c "assets/$package.zip" "package/$package"
+            fi
+          done
 
       - uses: actions/upload-artifact@v7
         with:
