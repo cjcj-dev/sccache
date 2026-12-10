@@ -32,8 +32,9 @@ jobs:
             targets: aarch64-unknown-linux-musl
             container: '{"image": "messense/rust-musl-cross:aarch64-musl"}'
           - platform: darwin
-            runner: macos-26
+            runner: ubuntu-24.04
             targets: aarch64-apple-darwin x86_64-apple-darwin
+            osxcross: true
           - platform: windows-x64
             runner: windows-2025
             targets: x86_64-pc-windows-msvc
@@ -46,6 +47,7 @@ jobs:
     env:
       RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
       RUST_TARGETS: ${{ matrix.targets }}
+      OSXCROSS: ${{ matrix.osxcross || '' }}
       CARGO_TARGET_DIR: target
     steps:
       - name: Validate tag
@@ -70,6 +72,35 @@ jobs:
             rustup target add "$target"
           done
 
+      - name: Install osxcross toolchain
+        if: ${{ matrix.osxcross }}
+        run: |
+          id="$(docker create crazymax/osxcross:latest-ubuntu)"
+          sudo docker cp "$id:/osxcross" /osxcross
+          docker rm "$id"
+          if ! command -v clang >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends clang
+          fi
+          arm64_cc="$(basename "$(ls /osxcross/bin/aarch64-apple-darwin*-clang | head -n 1)")"
+          arm64_cxx="$(basename "$(ls /osxcross/bin/aarch64-apple-darwin*-clang++ | head -n 1)")"
+          arm64_ar="$(basename "$(ls /osxcross/bin/aarch64-apple-darwin*-ar | head -n 1)")"
+          x64_cc="$(basename "$(ls /osxcross/bin/x86_64-apple-darwin*-clang | head -n 1)")"
+          x64_cxx="$(basename "$(ls /osxcross/bin/x86_64-apple-darwin*-clang++ | head -n 1)")"
+          x64_ar="$(basename "$(ls /osxcross/bin/x86_64-apple-darwin*-ar | head -n 1)")"
+          echo "/osxcross/bin" >> "$GITHUB_PATH"
+          {
+            echo "LD_LIBRARY_PATH=/osxcross/lib:${LD_LIBRARY_PATH:-}"
+            echo "CC_aarch64_apple_darwin=$arm64_cc"
+            echo "CXX_aarch64_apple_darwin=$arm64_cxx"
+            echo "AR_aarch64_apple_darwin=$arm64_ar"
+            echo "CARGO_TARGET_AARCH64_APPLE_DARWIN_LINKER=$arm64_cc"
+            echo "CC_x86_64_apple_darwin=$x64_cc"
+            echo "CXX_x86_64_apple_darwin=$x64_cxx"
+            echo "AR_x86_64_apple_darwin=$x64_ar"
+            echo "CARGO_TARGET_X86_64_APPLE_DARWIN_LINKER=$x64_cc"
+          } >> "$GITHUB_ENV"
+
       - name: Build sccache
         env:
           RUSTFLAGS: ${{ matrix.rustflags }}
@@ -90,15 +121,16 @@ jobs:
             cp "$CARGO_TARGET_DIR/$target/release/$binary" "package/$package/"
             cp README.md LICENSE "package/$package/"
             chmod +x "package/$package/$binary"
-            if [[ "$RUNNER_OS" == macOS ]]; then
-              expected_arch=arm64
-              if [[ "$target" == x86_64-apple-darwin ]]; then expected_arch=x86_64; fi
-              archs="$(lipo -archs "package/$package/$binary")"
-              test "$archs" = "$expected_arch"
-              otool -L "package/$package/$binary"
+            if [[ "$OSXCROSS" == true ]]; then
+              desc="$(file -b "package/$package/$binary")"
+              echo "$target: $desc"
               if [[ "$target" == aarch64-apple-darwin ]]; then
-                "package/$package/$binary" --version
+                [[ "$desc" == *"Mach-O 64-bit"*arm64* ]]
+              else
+                [[ "$desc" == *"Mach-O 64-bit"*x86_64* ]]
               fi
+              otool_bin="$(ls /osxcross/bin/*-otool | head -n 1)"
+              "$otool_bin" -L "package/$package/$binary"
             else
               "package/$package/$binary" --version
             fi
