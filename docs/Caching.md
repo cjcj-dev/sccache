@@ -21,6 +21,14 @@ In parallel, we also take into account in the hash:
   
 See https://github.com/mozilla/sccache/blob/8567bbe2ba493153e76177c1f9a6f98cc7ba419f/src/compiler/rust.rs#L122 for the full list
 
+### Cangjie
+
+sccache scans the requested package and resolves its transitive `.cjo`
+interfaces before looking up the cache. The key includes source contents,
+compiler and runtime fingerprints, the applicable build environment, and
+resolved native inputs. One cache entry stores the interface and primary
+artifact. sccache stages both files before publishing them. See [Cangjie](Cangjie.md) for supported invocations.
+
 ### C/C++ compiler
 
 For C/C++, the hash is generated with a blake3 digest of the preprocessed

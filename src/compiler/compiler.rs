@@ -16,6 +16,7 @@
 use crate::cache::{Cache, CacheWrite, DecompressionFailure, FileObjectSource, Storage};
 use crate::compiler::args::*;
 use crate::compiler::c::{CCompiler, CCompilerKind};
+use crate::compiler::cangjie::Cangjie;
 use crate::compiler::cicc::Cicc;
 use crate::compiler::clang::Clang;
 use crate::compiler::cudafe::CudaFE;
@@ -241,12 +242,14 @@ pub enum CompilerKind {
     C(CCompilerKind),
     /// A Rust compiler.
     Rust,
+    /// A Cangjie compiler.
+    Cangjie,
 }
 
 // Used for tests
 // Need to be consistent with `Language`
 #[allow(dead_code)]
-const EXPECTED_LANGUAGE_COUNT: usize = 22;
+const EXPECTED_LANGUAGE_COUNT: usize = 23;
 
 const DEFAULT_CACHE_READ_TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -297,6 +300,7 @@ pub enum Language {
     Ptx,
     Cubin,
     Rust,
+    Cangjie,
     Hip,
     CxxModule,
     LlvmIr,
@@ -355,6 +359,7 @@ impl Language {
             Language::Ptx => "ptx",
             Language::Cubin => "cubin",
             Language::Rust => "rust",
+            Language::Cangjie => "cangjie",
             Language::Hip => "hip",
             Language::CxxModule => "c++-module",
             Language::LlvmIr => "llvm-ir",
@@ -370,6 +375,7 @@ impl Language {
                 | Language::ObjectiveCPreprocessed
                 | Language::ObjectiveCxxPreprocessed
                 | Language::Rust
+                | Language::Cangjie
                 | Language::LlvmIr
         )
     }
@@ -417,7 +423,7 @@ impl Language {
             Language::CudaFE => None,
             Language::Ptx => None,
             Language::Cubin => None,
-            Language::Rust => None, // Let the compiler decide
+            Language::Rust | Language::Cangjie => None, // Let the compiler decide
             Language::Hip => Some("hip"),
             Language::GenericHeader => None, // Let the compiler decide
             Language::CxxModule => Some("c++-module"),
@@ -461,6 +467,7 @@ impl CompilerKind {
             Language::Ptx => "PTX",
             Language::Cubin => "CUBIN",
             Language::Rust => "Rust",
+            Language::Cangjie => "Cangjie",
             Language::Hip => "HIP",
             Language::LlvmIr => "LLVM IR",
         }
@@ -479,7 +486,7 @@ impl CompilerKind {
             CompilerKind::C(CCompilerKind::Ptxas) => textual_lang + " [ptxas]",
             CompilerKind::C(CCompilerKind::Nvhpc) => textual_lang + " [nvhpc]",
             CompilerKind::C(CCompilerKind::TaskingVX) => textual_lang + " [taskingvx]",
-            CompilerKind::Rust => textual_lang,
+            CompilerKind::Rust | CompilerKind::Cangjie => textual_lang,
         }
     }
 }
@@ -497,6 +504,7 @@ enum CacheLookupResult {
 }
 
 /// An interface to a compiler for argument parsing.
+#[async_trait]
 pub trait Compiler<T>: Send + Sync + 'static
 where
     T: CommandCreatorSync,
@@ -513,6 +521,16 @@ where
         cwd: &Path,
         env_vars: &[(OsString, OsString)],
     ) -> CompilerArguments<Box<dyn CompilerHasher<T> + 'static>>;
+    async fn prepare_arguments(
+        &self,
+        arguments: &[OsString],
+        cwd: &Path,
+        env_vars: &[(OsString, OsString)],
+        _creator: &T,
+        _pool: &tokio::runtime::Handle,
+    ) -> CompilerArguments<Box<dyn CompilerHasher<T>>> {
+        self.parse_arguments(arguments, cwd, env_vars)
+    }
     fn box_clone(&self) -> Box<dyn Compiler<T>>;
 }
 
@@ -663,6 +681,9 @@ where
             .collect::<Vec<_>>();
 
         let lookup = match cache_status.await {
+            (Ok(Ok(Cache::Hit(_))), _) if !compilation.cache_inputs_unchanged() => {
+                Ok(CacheLookupResult::Miss(MissType::Normal))
+            }
             (Ok(Ok(Cache::Hit(mut entry))), duration) => {
                 debug!(
                     "[{}]: Cache hit in {}",
@@ -697,7 +718,12 @@ where
                 };
 
                 let hit = CompileResult::CacheHit(duration, direct_cache_type);
-                match entry.extract_objects(filtered_outputs, &pool).await {
+                let restored = if compilation.stage_cached_outputs() {
+                    entry.extract_staged_objects(filtered_outputs, &pool).await
+                } else {
+                    entry.extract_objects(filtered_outputs, &pool).await
+                };
+                match restored {
                     Ok(()) => Ok(CacheLookupResult::Success(hit, output)),
                     Err(e) => {
                         if e.downcast_ref::<DecompressionFailure>().is_some() {
@@ -890,6 +916,24 @@ where
     fn language(&self) -> Language;
 }
 
+async fn run_local_compile<T: CommandCreatorSync>(
+    command: Box<dyn CompileCommand<T>>,
+    compilation: Box<dyn Compilation<T>>,
+    creator: &T,
+    service: &server::SccacheService<T>,
+    cacheable: Cacheable,
+) -> Result<(Cacheable, DistType, process::Output)> {
+    let output = command.execute(service, creator).await?;
+    let cacheable = if output.status.success()
+        && (!compilation.cache_inputs_unchanged() || !compilation.validate_local_outputs(&output))
+    {
+        Cacheable::No
+    } else {
+        cacheable
+    };
+    Ok((cacheable, DistType::NoDist, output))
+}
+
 #[cfg(not(feature = "dist-client"))]
 async fn dist_or_local_compile<T>(
     service: &server::SccacheService<T>,
@@ -909,10 +953,7 @@ where
         .context("Failed to generate compile commands")?;
 
     debug!("[{}]: Compiling locally", out_pretty);
-    compile_cmd
-        .execute(&service, &creator)
-        .await
-        .map(move |o| (cacheable, DistType::NoDist, o))
+    run_local_compile(compile_cmd, compilation, &creator, service, cacheable).await
 }
 
 #[cfg(feature = "dist-client")]
@@ -943,10 +984,7 @@ where
         Some(dc) => dc,
         None => {
             debug!("[{}]: Compiling locally", out_pretty);
-            return compile_cmd
-                .execute(service, &creator)
-                .await
-                .map(move |o| (cacheable, DistType::NoDist, o));
+            return run_local_compile(compile_cmd, compilation, &creator, service, cacheable).await;
         }
     };
 
@@ -1174,6 +1212,18 @@ where
     ) -> Result<DistPackagers>;
 
     fn is_locally_preprocessed(&self) -> bool {
+        true
+    }
+
+    fn stage_cached_outputs(&self) -> bool {
+        false
+    }
+
+    fn cache_inputs_unchanged(&self) -> bool {
+        true
+    }
+
+    fn validate_local_outputs(&self, _output: &process::Output) -> bool {
         true
     }
 
@@ -1507,6 +1557,11 @@ where
     T: CommandCreatorSync,
 {
     trace!("detect_compiler: {}", executable.display());
+    if Cangjie::is_executable(executable) {
+        let compiler = Cangjie::detect(&creator, executable, cwd, env).await?;
+        return Ok((Box::new(compiler), None));
+    }
+
     // First, see if this looks like rustc.
 
     let maybe_rustc_executable = if is_rustc_like(executable) {
@@ -2188,6 +2243,7 @@ mod test {
             Language::Ptx,
             Language::Cubin,
             Language::Rust,
+            Language::Cangjie,
             Language::Hip,
             Language::LlvmIr,
         ];

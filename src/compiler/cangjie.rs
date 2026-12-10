@@ -1,0 +1,2949 @@
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+use super::msvc::SplitMsvcResponseFileArgs;
+use super::{
+    CCompileCommand, CacheControl, Cacheable, ColorMode, Compilation, CompileCommand, Compiler,
+    CompilerArguments, CompilerHasher, CompilerKind, DirectCacheType, HashResult, Language,
+    SingleCompileCommand,
+};
+use crate::cache::{FileObjectSource, Storage};
+use crate::dist;
+use crate::errors::*;
+use crate::mock_command::{CommandCreatorSync, RunCommand};
+use crate::util::{Digest, HashToDigest, run_input_output};
+use async_trait::async_trait;
+use filetime::FileTime;
+use fs_err as fs;
+use serde::Deserialize;
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::env;
+use std::ffi::{OsStr, OsString};
+use std::hash::Hash;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, LazyLock, Mutex};
+use tempfile::TempDir;
+
+type Environment = [(OsString, OsString)];
+
+#[derive(Clone, Debug)]
+pub(super) struct Cangjie {
+    executable: PathBuf,
+    version: String,
+    host: String,
+    digests: Arc<Mutex<HashMap<PathBuf, (FileStamp, String)>>>,
+    scans: Arc<Mutex<HashMap<(String, String), Package>>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct FileStamp {
+    len: u64,
+    modified: FileTime,
+    #[cfg(unix)]
+    identity: (u64, u64, i64, i64),
+}
+
+impl FileStamp {
+    fn new(metadata: &std::fs::Metadata) -> Self {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+
+        Self {
+            len: metadata.len(),
+            modified: FileTime::from_last_modification_time(metadata),
+            #[cfg(unix)]
+            identity: (
+                metadata.dev(),
+                metadata.ino(),
+                metadata.ctime(),
+                metadata.ctime_nsec(),
+            ),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Product {
+    Static,
+    Shared,
+    Object,
+    Chir,
+    Bitcode,
+    Macro,
+}
+
+#[derive(Clone, Debug)]
+struct Arguments {
+    command: Vec<OsString>,
+    key_args: Vec<OsString>,
+    scan_args: Vec<OsString>,
+    responses: Vec<String>,
+    package: Option<PathBuf>,
+    sources: Vec<PathBuf>,
+    extra_inputs: Vec<PathBuf>,
+    cfg_dirs: Vec<PathBuf>,
+    macro_libs: Vec<PathBuf>,
+    imports: Vec<PathBuf>,
+    libraries: Vec<PathBuf>,
+    output_dir: Option<PathBuf>,
+    output: Option<PathBuf>,
+    target: Option<String>,
+    product: Product,
+    lto: bool,
+    native_lto: bool,
+    debug: bool,
+    trimpath: Option<PathBuf>,
+    test: bool,
+    test_only: bool,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Package {
+    package: String,
+    is_macro: bool,
+    dependencies: Vec<Dependency>,
+    #[serde(rename = "std-dependencies")]
+    std_dependencies: Vec<BTreeMap<String, Vec<String>>>,
+    product: bool,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Dependency {
+    package: String,
+    or_package: Option<String>,
+}
+
+#[derive(Clone)]
+struct Prepared {
+    key: String,
+    outputs: Vec<FileObjectSource>,
+    previous_outputs: Vec<Option<FileStamp>>,
+    inputs: BTreeMap<PathBuf, FileStamp>,
+    missing_native_inputs: BTreeSet<PathBuf>,
+    sources: Vec<PathBuf>,
+}
+
+#[derive(Clone)]
+struct Hasher {
+    compiler: Cangjie,
+    args: Arguments,
+    prepared: Option<Prepared>,
+}
+
+impl std::fmt::Debug for Hasher {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Cangjie")
+            .field("args", &self.args.command)
+            .finish()
+    }
+}
+
+struct CangjieCompilation {
+    executable: PathBuf,
+    args: Arguments,
+    cwd: PathBuf,
+    env: Vec<(OsString, OsString)>,
+    outputs: Vec<FileObjectSource>,
+    previous_outputs: Vec<Option<FileStamp>>,
+    inputs: BTreeMap<PathBuf, FileStamp>,
+    missing_native_inputs: BTreeSet<PathBuf>,
+    sources: Vec<PathBuf>,
+}
+
+impl Cangjie {
+    pub(super) fn is_executable(path: &Path) -> bool {
+        path.file_name()
+            .and_then(OsStr::to_str)
+            .is_some_and(|name| {
+                matches!(
+                    name.to_ascii_lowercase().as_str(),
+                    "cjc" | "cjc.exe" | "cjc-stage0" | "cjc-stage0.exe"
+                )
+            })
+    }
+
+    pub(super) async fn detect<T: CommandCreatorSync>(
+        creator: &T,
+        executable: &Path,
+        cwd: &Path,
+        env: &Environment,
+    ) -> Result<Self> {
+        let output = invoke(creator, executable, [OsStr::new("--version")], cwd, env).await?;
+        let version = String::from_utf8(output)?;
+        let host = version
+            .lines()
+            .find_map(|line| line.strip_prefix("Target: "))
+            .context("missing Cangjie target in --version output")?;
+        if !version.lines().any(|line| {
+            line.strip_prefix("Cangjie Compiler: ")
+                .is_some_and(|version| version.starts_with(|c: char| c.is_ascii_digit()))
+        }) {
+            bail!("unrecognized Cangjie --version output");
+        }
+        Ok(Self {
+            executable: executable.to_owned(),
+            host: host.trim().to_owned(),
+            version,
+            digests: Arc::default(),
+            scans: Arc::default(),
+        })
+    }
+
+    fn tool_digest(&self, path: &Path) -> Result<String> {
+        // On Unix ctime and inode also detect replacements that preserve mtime.
+        // Windows has no corresponding portable change-time check.
+        if !cfg!(unix) {
+            return digest_file(path);
+        }
+        let file = fs::File::open(path)?;
+        let stamp = FileStamp::new(&file.metadata()?);
+        if let Some((previous, digest)) = self.digests.lock().unwrap().get(path)
+            && *previous == stamp
+        {
+            return Ok(digest.clone());
+        }
+        let digest = Digest::reader_sync(file)?;
+        if stamp != FileStamp::new(&fs::metadata(path)?) {
+            bail!("toolchain file changed while hashing {}", path.display());
+        }
+        let mut digests = self.digests.lock().unwrap();
+        if digests.len() >= 4096 {
+            digests.clear();
+        }
+        digests.insert(path.to_owned(), (stamp, digest.clone()));
+        Ok(digest)
+    }
+
+    fn fingerprint(
+        &self,
+        sdk: &Sdk,
+        paths: &[PathBuf],
+        loader_paths: &[PathBuf],
+    ) -> Result<String> {
+        let mut files = BTreeSet::from([self.executable.clone()]);
+        let frontend = if cfg!(windows) {
+            "cjc-frontend.exe"
+        } else {
+            "cjc-frontend"
+        };
+        for root in [&sdk.compiler_root, &sdk.home] {
+            add_file(&mut files, root.join("bin").join(frontend))?;
+            for tuple in [&sdk.host.tuple, &sdk.target.tuple] {
+                let runtime = root.join("runtime/lib").join(tuple);
+                for name in [
+                    "libcangjie-runtime.so",
+                    "libcangjie-runtime.dylib",
+                    "libcangjie-runtime.dll",
+                    "cangjie-runtime.dll",
+                ] {
+                    for directory in [&runtime, root, &root.join("bin")] {
+                        add_file(&mut files, directory.join(name))?;
+                    }
+                }
+            }
+        }
+        if let Some(parent) = self.executable.parent() {
+            add_file(&mut files, parent.join(frontend))?;
+        }
+        for directory in loader_paths {
+            collect_files(directory, &mut files, |name| {
+                (name.starts_with("libcangjie-")
+                    || name.starts_with("cangjie-runtime")
+                    || name.starts_with("libLLVM")
+                    || name.starts_with("libLTO")
+                    || name.starts_with("libboundscheck"))
+                    && native_library_name(name)
+            })?;
+        }
+        let llvm = sdk.home.join("third_party/llvm");
+        for name in [
+            "opt",
+            "llc",
+            "llvm-ar",
+            "llvm-link",
+            "llvm-objcopy",
+            "ld.lld",
+            "ld64.lld",
+        ] {
+            add_file(
+                &mut files,
+                llvm.join("bin")
+                    .join(format!("{name}{}", env::consts::EXE_SUFFIX)),
+            )?;
+        }
+        collect_files(&llvm.join("lib"), &mut files, native_library_name)?;
+        for name in ["ar", "ld", "libtool", "strip"] {
+            if let Some(path) = find_program(paths, name) {
+                files.insert(path);
+            }
+        }
+
+        let mut key = Digest::new();
+        (&self.version, &self.executable, &sdk.compiler_root)
+            .hash(&mut HashToDigest { digest: &mut key });
+        for path in files {
+            (path.file_name(), self.tool_digest(&path)?)
+                .hash(&mut HashToDigest { digest: &mut key });
+        }
+        Ok(key.finish())
+    }
+}
+
+async fn invoke<T: CommandCreatorSync>(
+    creator: &T,
+    executable: &Path,
+    args: impl IntoIterator<Item = &OsStr>,
+    cwd: &Path,
+    env: &Environment,
+) -> Result<Vec<u8>> {
+    let mut command = creator
+        .clone()
+        .new_command_with_env(executable, env.iter().cloned());
+    command
+        .args(&args.into_iter().collect::<Vec<_>>())
+        .current_dir(cwd);
+    Ok(run_input_output(command, None).await?.stdout)
+}
+
+fn env_value<'a>(env: &'a Environment, key: &str) -> Option<&'a OsStr> {
+    env.iter()
+        .rev()
+        .find(|(name, _)| {
+            if cfg!(windows) {
+                name.eq_ignore_ascii_case(key)
+            } else {
+                name == key
+            }
+        })
+        .map(|(_, value)| value.as_os_str())
+}
+
+fn key_environment(env: &Environment, macros: bool) -> Vec<&(OsString, OsString)> {
+    let mut variables = env
+        .iter()
+        .filter(|(name, _)| {
+            let name = name.to_string_lossy();
+            let name = if cfg!(windows) {
+                Cow::Owned(name.to_ascii_uppercase())
+            } else {
+                name
+            };
+            if name.starts_with("SCCACHE_")
+                || matches!(name.as_ref(), "PWD" | "OLDPWD" | "SHLVL" | "_")
+            {
+                return false;
+            }
+            macros
+                || name.starts_with("CANGJIE")
+                || name.starts_with("CJC")
+                || name.starts_with("LC_")
+                || name.starts_with("LD_")
+                || name.starts_with("DYLD_")
+                || matches!(
+                    name.as_ref(),
+                    "PATH"
+                        | "PATHEXT"
+                        | "LIBRARY_PATH"
+                        | "COMPILER_PATH"
+                        | "GCC_EXEC_PREFIX"
+                        | "LIB"
+                        | "LIBPATH"
+                        | "INCLUDE"
+                        | "SYSTEMROOT"
+                        | "SDKROOT"
+                        | "DEVELOPER_DIR"
+                        | "MACOSX_DEPLOYMENT_TARGET"
+                        | "SOURCE_DATE_EPOCH"
+                        | "ZERO_AR_DATE"
+                        | "LANG"
+                        | "LANGUAGE"
+                        | "TZ"
+                        | "TERM"
+                        | "NO_COLOR"
+                        | "CLICOLOR"
+                        | "CLICOLOR_FORCE"
+                )
+        })
+        .collect::<Vec<_>>();
+    variables.sort();
+    variables
+}
+
+fn env_paths(env: &Environment, key: &str, cwd: &Path) -> Vec<PathBuf> {
+    env_value(env, key)
+        .into_iter()
+        .flat_map(env::split_paths)
+        .map(|path| cwd.join(path))
+        .collect()
+}
+
+fn relative(path: &Path, cwd: &Path) -> PathBuf {
+    path.strip_prefix(cwd)
+        .unwrap_or(path)
+        .components()
+        .collect()
+}
+
+pub(crate) fn expand_local_response_files(
+    executable: &Path,
+    arguments: Vec<OsString>,
+    cwd: &Path,
+) -> Vec<OsString> {
+    if Cangjie::is_executable(executable)
+        && arguments
+            .iter()
+            .any(|arg| arg.as_encoded_bytes().starts_with(b"@"))
+    {
+        let mut expanded = Vec::new();
+        if expand_response_files(
+            &arguments,
+            cwd,
+            cfg!(windows),
+            0,
+            &mut expanded,
+            &mut Vec::new(),
+        )
+        .is_ok()
+        {
+            return expanded;
+        }
+    }
+    arguments
+}
+
+fn expand_response_files(
+    arguments: &[OsString],
+    cwd: &Path,
+    windows: bool,
+    depth: usize,
+    expanded: &mut Vec<OsString>,
+    responses: &mut Vec<String>,
+) -> Result<()> {
+    if depth > 16 {
+        bail!("nested Cangjie response files exceed the depth limit");
+    }
+    for arg in arguments {
+        if let Some(path) = arg.to_str().and_then(|arg| arg.strip_prefix('@')) {
+            let path = cwd.join(path);
+            let metadata = fs::metadata(&path)?;
+            if !metadata.is_file() || metadata.len() > 8 * 1024 * 1024 || responses.len() >= 128 {
+                bail!("unsupported Cangjie response file {}", path.display());
+            }
+            let bytes = fs::read(path)?;
+            let contents = std::str::from_utf8(&bytes)?.trim_start_matches('\u{feff}');
+            let args = if windows {
+                SplitMsvcResponseFileArgs::new(contents).collect()
+            } else {
+                shlex::split(contents).context("invalid quoting in Cangjie response file")?
+            };
+            let args = args.into_iter().map(OsString::from).collect::<Vec<_>>();
+            responses.push(Digest::reader_sync(bytes.as_slice())?);
+            expand_response_files(&args, cwd, windows, depth + 1, expanded, responses)?;
+        } else {
+            expanded.push(arg.clone());
+        }
+    }
+    Ok(())
+}
+
+fn parse_arguments(arguments: &[OsString], cwd: &Path) -> anyhow::Result<Arguments, &'static str> {
+    let mut command = Vec::new();
+    let mut responses = Vec::new();
+    expand_response_files(
+        arguments,
+        cwd,
+        cfg!(windows),
+        0,
+        &mut command,
+        &mut responses,
+    )
+    .map_err(|_| "Cangjie response file")?;
+
+    let mut parsed = Arguments {
+        command: Vec::new(),
+        key_args: Vec::new(),
+        scan_args: Vec::new(),
+        responses,
+        package: None,
+        sources: Vec::new(),
+        extra_inputs: Vec::new(),
+        cfg_dirs: Vec::new(),
+        macro_libs: Vec::new(),
+        imports: Vec::new(),
+        libraries: Vec::new(),
+        output_dir: None,
+        output: None,
+        target: None,
+        product: Product::Static,
+        lto: false,
+        native_lto: false,
+        debug: false,
+        trimpath: None,
+        test: false,
+        test_only: false,
+    };
+    let mut product = None;
+    let mut macro_build = false;
+    let mut args = command.iter();
+    while let Some(arg) = args.next() {
+        let arg = arg.to_str().ok_or("Cangjie non-UTF-8 argument")?;
+        let (option, inline_value) = arg
+            .split_once('=')
+            .map_or((arg, None), |(k, v)| (k, Some(v)));
+        let (option, inline_value) =
+            if inline_value.is_none() && option.starts_with('-') && !option.starts_with("--") {
+                ["-L", "-l", "-o", "-j"]
+                    .into_iter()
+                    .find_map(|prefix| {
+                        option
+                            .strip_prefix(prefix)
+                            .filter(|v| !v.is_empty())
+                            .map(|v| (prefix, Some(v)))
+                    })
+                    .unwrap_or((option, inline_value))
+            } else {
+                (option, inline_value)
+            };
+        let mut value = || {
+            inline_value
+                .or_else(|| args.next().and_then(|value| value.to_str()))
+                .filter(|value| !value.is_empty() && !value.starts_with('-'))
+                .ok_or("Cangjie missing option value")
+        };
+
+        match option {
+            "--version" | "-v" | "--help" | "-h" | "--scan-dependency" | "--parse-ast" => {
+                return Err("Cangjie compiler query");
+            }
+            option if option.starts_with("--dump-") || option.starts_with("--print-") => {
+                return Err("Cangjie compiler query");
+            }
+            "-l" | "--library" | "--link-option" | "--link-options" => {
+                return Err("Cangjie external linker options");
+            }
+            "--incremental-compile"
+            | "--save-temps"
+            | "--plugin"
+            | "--verbose"
+            | "-V"
+            | "--debug-macro" => return Err("Cangjie compiler side effects"),
+            "--output-type" => {
+                let kind = match value()? {
+                    "staticlib" => Product::Static,
+                    "dylib" => Product::Shared,
+                    "obj" => Product::Object,
+                    "chir" => Product::Chir,
+                    "bc" => Product::Bitcode,
+                    "exe" => return Err("Cangjie executable linking"),
+                    _ => return Err("Cangjie output type"),
+                };
+                if product.replace(kind).is_some() {
+                    return Err("Cangjie repeated output type");
+                }
+                parsed
+                    .key_args
+                    .extend([option.into(), value_for_product(kind).into()]);
+            }
+            "--compile-macro" if inline_value.is_none() => {
+                macro_build = true;
+                parsed.key_args.push(option.into());
+            }
+            "-p" | "--package" | "-o" | "--output" | "--output-dir" | "--import-path" | "-L"
+            | "--library-path" | "--macro-lib" | "--trimpath" | "--debug-prefix-map" => {
+                let value = value()?;
+                let path = PathBuf::from(value);
+                let name = match option {
+                    "-p" | "--package" => {
+                        if inline_value.is_some() {
+                            return Err("Cangjie package option requires a separate argument");
+                        }
+                        if parsed.package.replace(path.clone()).is_some() {
+                            return Err("Cangjie repeated package directory");
+                        }
+                        "-p"
+                    }
+                    "-o" | "--output" => {
+                        if parsed.output.replace(path.clone()).is_some() {
+                            return Err("Cangjie repeated output path");
+                        }
+                        "-o"
+                    }
+                    "--output-dir" => {
+                        if parsed.output_dir.replace(path.clone()).is_some() {
+                            return Err("Cangjie repeated output directory");
+                        }
+                        option
+                    }
+                    "--import-path" => {
+                        parsed.imports.push(path.clone());
+                        parsed.scan_args.extend([option.into(), value.into()]);
+                        option
+                    }
+                    "-L" | "--library-path" => {
+                        parsed.libraries.push(path.clone());
+                        "-L"
+                    }
+                    "--macro-lib" => {
+                        parsed.macro_libs.push(path.clone());
+                        option
+                    }
+                    "--trimpath" => {
+                        if parsed.trimpath.replace(path.clone()).is_some() {
+                            return Err("Cangjie repeated trimpath");
+                        }
+                        option
+                    }
+                    // Only --trimpath is used to establish that a debug build is relocatable.
+                    "--debug-prefix-map" => option,
+                    _ => unreachable!(),
+                };
+                parsed
+                    .key_args
+                    .extend([name.into(), relative(&cwd.join(path), cwd).into_os_string()]);
+            }
+            "--cfg"
+            | "--module-name"
+            | "--target"
+            | "--compile-target"
+            | "--lto"
+            | "--lto-staticlib-format"
+            | "--lto-keep-pkg-visibility"
+            | "--target-cpu"
+            | "--int-overflow"
+            | "--diagnostic-format"
+            | "--error-count-limit"
+            | "--mock"
+            | "-Won"
+            | "-Woff"
+            | "--warn-on"
+            | "--warn-off"
+            | "-j"
+            | "--jobs"
+            | "--apc-split-num" => {
+                let value = if option == "--lto-keep-pkg-visibility" {
+                    inline_value
+                        .or_else(|| args.next().and_then(|value| value.to_str()))
+                        .ok_or("Cangjie missing option value")?
+                } else {
+                    value()?
+                };
+                match option {
+                    "--target" => parsed.target = Some(value.to_owned()),
+                    "--lto" => parsed.lto = true,
+                    "--lto-staticlib-format" => parsed.native_lto = value == "native",
+                    "--cfg" if !value.contains('=') => parsed.cfg_dirs.push(PathBuf::from(value)),
+                    "--target-cpu" if value == "native" => return Err("Cangjie host CPU tuning"),
+                    _ => {}
+                }
+                if matches!(
+                    option,
+                    "--cfg" | "--module-name" | "--target" | "--mock" | "--target-cpu" | "--lto"
+                ) {
+                    parsed.scan_args.extend([option.into(), value.into()]);
+                }
+                let value = if option == "--cfg" && !value.contains('=') {
+                    relative(&cwd.join(value), cwd).into_os_string()
+                } else {
+                    value.into()
+                };
+                parsed.key_args.extend([option.into(), value]);
+            }
+            "-g"
+            | "--test"
+            | "--test-only"
+            | "--no-sub-pkg"
+            | "--no-prelude"
+            | "--export-for-test"
+            | "--experimental"
+            | "--enable-eh"
+            | "--fast-math"
+            | "--static-std"
+            | "--dy-std"
+            | "--static-libs"
+            | "--dy-libs"
+            | "--static"
+            | "-s"
+            | "--strip-all"
+            | "--compile-as-exe"
+            | "--set-runtime-rpath"
+            | "--disable-reflection"
+            | "--discard-eh-frame"
+            | "--parallel-macro-expansion"
+            | "--apc"
+            | "--aggressive-parallel-compile"
+            | "-O"
+            | "-O0"
+            | "-O1"
+            | "-O2"
+            | "-O3"
+            | "-Os"
+            | "-Oz"
+                if inline_value.is_none() =>
+            {
+                match option {
+                    "-g" => parsed.debug = true,
+                    "--test" => parsed.test = true,
+                    "--test-only" => parsed.test_only = true,
+                    _ => {}
+                }
+                if matches!(
+                    option,
+                    "-g" | "--test"
+                        | "--test-only"
+                        | "--no-sub-pkg"
+                        | "--no-prelude"
+                        | "--experimental"
+                        | "--enable-eh"
+                        | "--export-for-test"
+                ) {
+                    parsed.scan_args.push(option.into());
+                }
+                parsed.key_args.push(arg.into());
+            }
+            "--emit-chir" if inline_value.is_none_or(|value| matches!(value, "raw" | "opt")) => {
+                if product.replace(Product::Chir).is_some() {
+                    return Err("Cangjie repeated output type");
+                }
+                parsed.key_args.push(arg.into());
+            }
+            option if !option.starts_with('-') => {
+                let path = PathBuf::from(arg);
+                match path.extension().and_then(OsStr::to_str) {
+                    Some("cj") => parsed.sources.push(path.clone()),
+                    Some("o" | "obj" | "a" | "so" | "dylib" | "dll" | "lib" | "bc") => {
+                        parsed.extra_inputs.push(path.clone());
+                    }
+                    _ => return Err("Cangjie unsupported input"),
+                }
+                parsed
+                    .key_args
+                    .push(relative(&cwd.join(path), cwd).into_os_string());
+            }
+            _ => return Err("Cangjie unsupported option"),
+        }
+    }
+
+    parsed.product = match (macro_build, product) {
+        (true, None) => Product::Macro,
+        (false, Some(product)) => product,
+        (true, Some(_)) => return Err("Cangjie incompatible output type"),
+        (false, None) => return Err("Cangjie executable linking"),
+    };
+    if parsed.package.is_some() != parsed.sources.is_empty() {
+        return Err("Cangjie package or source files required");
+    }
+    if parsed.output.is_some() && matches!(parsed.product, Product::Macro | Product::Chir) {
+        return Err("Cangjie output name for macro or CHIR");
+    }
+    if parsed.debug && parsed.product == Product::Chir {
+        return Err("Cangjie debug CHIR");
+    }
+    if parsed.output_dir.is_some()
+        && parsed
+            .output
+            .as_ref()
+            .is_some_and(|path| path.is_absolute())
+    {
+        return Err("Cangjie absolute -o with --output-dir");
+    }
+    parsed.command = command;
+    Ok(parsed)
+}
+
+fn value_for_product(product: Product) -> &'static str {
+    match product {
+        Product::Static => "staticlib",
+        Product::Shared => "dylib",
+        Product::Object => "obj",
+        Product::Chir => "chir",
+        Product::Bitcode => "bc",
+        Product::Macro => unreachable!(),
+    }
+}
+
+impl Arguments {
+    fn source_files(&self, cwd: &Path) -> Result<Vec<PathBuf>> {
+        let Some(package) = &self.package else {
+            return Ok(self.sources.iter().map(|path| cwd.join(path)).collect());
+        };
+
+        let mut sources = Vec::new();
+        for entry in fs::read_dir(cwd.join(package))? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let path = entry.path();
+            let is_test = name.to_str().is_some_and(|name| name.ends_with("_test.cj"));
+            if Path::new(&name).extension() == Some(OsStr::new("cj"))
+                && (!is_test || self.test || self.test_only)
+                && (!self.test_only || is_test)
+                && fs::metadata(&path)?.is_file()
+            {
+                sources.push(path);
+            }
+        }
+        sources.sort();
+        if sources.is_empty() {
+            bail!("no Cangjie source files selected");
+        }
+        Ok(sources)
+    }
+
+    fn source_scan(
+        &self,
+        sources: &[PathBuf],
+        cwd: &Path,
+        env: &Environment,
+    ) -> Result<(Option<TempDir>, Vec<OsString>)> {
+        let mut args = self.scan_args.clone();
+        let temporary;
+        let package = if let Some(package) = &self.package {
+            temporary = None;
+            package.clone()
+        } else {
+            // The driver only accepts a package directory or a .cjo in scan mode.
+            // Copy the explicit inputs into an isolated package, preserving basenames.
+            let root = env_value(env, "TMPDIR").map_or_else(env::temp_dir, |path| cwd.join(path));
+            let staging = tempfile::Builder::new()
+                .prefix("sccache-cjc-scan-")
+                .tempdir_in(root)?;
+            let mut copied = BTreeSet::new();
+            for (path, original) in sources.iter().zip(&self.sources) {
+                let name = path.file_name().context("source has no filename")?;
+                if !copied.insert(name) {
+                    bail!("duplicate Cangjie source basename {}", original.display());
+                }
+                if !self.test && !self.test_only && name.to_string_lossy().ends_with("_test.cj") {
+                    // Explicit test-named sources are compiled even outside --test.
+                    bail!("explicit test source requires a different dependency scan");
+                }
+                fs::copy(path, staging.path().join(name))?;
+            }
+            let path = staging.path().to_owned();
+            temporary = Some(staging);
+            path
+        };
+        args.extend([
+            "--scan-dependency".into(),
+            "-p".into(),
+            package.into_os_string(),
+        ]);
+        Ok((temporary, args))
+    }
+
+    fn output_files(
+        &self,
+        package: &Package,
+        target: &Target,
+        cwd: &Path,
+    ) -> Result<Vec<FileObjectSource>> {
+        let name = if self.test_only {
+            format!("{}$test", package.package)
+        } else {
+            package.package.clone()
+        };
+        let name = name.as_str();
+        let stem = if name == "default" && self.package.is_none() {
+            self.sources[0]
+                .file_stem()
+                .and_then(OsStr::to_str)
+                .context("invalid source basename")?
+        } else {
+            name
+        };
+        let base = self
+            .output_dir
+            .as_ref()
+            .map_or(cwd.to_owned(), |dir| cwd.join(dir));
+        if !base.is_dir() {
+            bail!(
+                "Cangjie output directory does not exist: {}",
+                base.display()
+            );
+        }
+        let filename = match self.product {
+            Product::Static if self.lto && !self.native_lto => format!("lib{stem}.bc"),
+            Product::Static => format!("lib{stem}.a"),
+            Product::Shared => format!("lib{stem}.{}", target.shared_extension()),
+            Product::Macro => format!("lib-macro_{stem}.{}", target.shared_extension()),
+            Product::Object => format!("{stem}.o"),
+            Product::Chir => format!("{name}.chir"),
+            Product::Bitcode => format!("{stem}.bc"),
+        };
+        let (directory, product) = match &self.output {
+            Some(output) if base.join(output).is_dir() => {
+                let dir = base.join(output);
+                let product = dir.join(filename);
+                (dir, product)
+            }
+            Some(output) => {
+                if output.as_os_str().to_string_lossy().ends_with(['/', '\\']) {
+                    bail!("Cangjie -o directory does not exist");
+                }
+                let path = base.join(output);
+                let dir = path
+                    .parent()
+                    .context("Cangjie output has no parent")?
+                    .to_owned();
+                if !dir.is_dir() {
+                    bail!("Cangjie -o parent does not exist: {}", dir.display());
+                }
+                (dir, path)
+            }
+            None => (base.clone(), base.join(filename)),
+        };
+        let interface_dir = if self.output_dir.is_some() {
+            &base
+        } else {
+            &directory
+        };
+        let interface = interface_dir.join(format!("{name}.cjo"));
+        if product == interface {
+            bail!("Cangjie product overlaps its .cjo output");
+        }
+
+        let mut outputs = vec![FileObjectSource {
+            key: "product".into(),
+            path: product,
+            optional: false,
+        }];
+        if target.os == "windows" && matches!(self.product, Product::Shared | Product::Macro) {
+            let library = directory.join(format!("{stem}.lib"));
+            if outputs[0].path != library {
+                outputs.push(FileObjectSource {
+                    key: "import-library".into(),
+                    path: library,
+                    optional: true,
+                });
+            }
+        }
+        // Publish the interface last so consumers that discover the package by
+        // its .cjo also see the accompanying product.
+        outputs.push(FileObjectSource {
+            key: "interface".into(),
+            path: interface,
+            optional: false,
+        });
+        for output in &outputs {
+            match fs::symlink_metadata(&output.path) {
+                Ok(metadata) if !metadata.is_file() => bail!(
+                    "Cangjie output is not a regular file: {}",
+                    output.path.display()
+                ),
+                Ok(_) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Ok(outputs)
+    }
+
+    fn key_path<'a>(&'a self, path: &'a Path, cwd: &'a Path) -> PathBuf {
+        if self.debug {
+            if let Some(trimpath) = &self.trimpath
+                && trimpath.is_absolute()
+                && let Ok(path) = path.strip_prefix(trimpath)
+            {
+                return path.to_owned();
+            }
+            return path.to_owned();
+        }
+        relative(path, cwd)
+    }
+}
+
+#[derive(Clone)]
+struct Target {
+    os: &'static str,
+    arch: &'static str,
+    tuple: String,
+}
+
+impl Target {
+    fn new(triple: &str, home: &Path) -> Result<Self> {
+        let arch = match triple.split('-').next() {
+            Some("x86_64") => "x86_64",
+            Some("aarch64" | "arm64") => "aarch64",
+            _ => bail!("unsupported Cangjie target architecture {triple}"),
+        };
+        let (os, prefixes): (_, &[_]) = if triple.contains("linux") && triple.ends_with("gnu") {
+            ("linux", &["linux"])
+        } else if triple.contains("apple-darwin") {
+            ("darwin", &["darwin", "macos"])
+        } else if triple.contains("windows") || triple.contains("mingw") {
+            ("windows", &["windows"])
+        } else {
+            bail!("unsupported Cangjie target {triple}");
+        };
+        let tuple = prefixes
+            .iter()
+            .map(|prefix| format!("{prefix}_{arch}_cjnative"))
+            .find(|tuple| home.join("modules").join(tuple).is_dir())
+            .with_context(|| format!("Cangjie modules for {triple} are missing"))?;
+        Ok(Self { os, arch, tuple })
+    }
+
+    fn shared_extension(&self) -> &'static str {
+        match self.os {
+            "windows" => "dll",
+            "darwin" => "dylib",
+            _ => "so",
+        }
+    }
+
+    fn linux_system_dirs(&self) -> Vec<PathBuf> {
+        let multiarch = format!("{}-linux-gnu", self.arch);
+        [
+            format!("/lib/{multiarch}"),
+            format!("/usr/lib/{multiarch}"),
+            format!("/usr/local/lib/{multiarch}"),
+            format!("/usr/{multiarch}/lib"),
+            format!("/usr/{multiarch}/lib64"),
+            format!("/usr/lib/{multiarch}64"),
+            "/usr/local/lib".into(),
+            "/usr/local/lib64".into(),
+            "/lib".into(),
+            "/lib64".into(),
+            "/usr/lib".into(),
+            "/usr/lib64".into(),
+        ]
+        .into_iter()
+        .map(PathBuf::from)
+        .collect()
+    }
+}
+
+#[derive(Clone)]
+struct Sdk {
+    compiler_root: PathBuf,
+    home: PathBuf,
+    host: Target,
+    target: Target,
+}
+
+impl Sdk {
+    fn new(compiler: &Cangjie, args: &Arguments, cwd: &Path, env: &Environment) -> Result<Self> {
+        let real_exe = fs::canonicalize(&compiler.executable)?;
+        let compiler_root = real_exe
+            .parent()
+            .and_then(Path::parent)
+            .context("Cangjie compiler has no installation root")?
+            .to_owned();
+        let home = env_value(env, "CANGJIE_HOME")
+            .map_or_else(|| compiler_root.clone(), |path| cwd.join(path));
+        let host = Target::new(&compiler.host, &home)?;
+        let target = Target::new(args.target.as_deref().unwrap_or(&compiler.host), &home)?;
+        if target.tuple != host.tuple {
+            bail!("Cangjie cross-compilation toolchain");
+        }
+        Ok(Self {
+            compiler_root,
+            home,
+            host,
+            target,
+        })
+    }
+
+    fn import_dirs(&self, args: &Arguments, cwd: &Path, env: &Environment) -> Vec<PathBuf> {
+        args.imports
+            .iter()
+            .map(|path| cwd.join(path))
+            .chain([cwd.to_owned()])
+            .chain(env_paths(env, "CANGJIE_PATH", cwd))
+            .chain([
+                self.home.join("modules").join(&self.target.tuple),
+                self.home.join("third_party/flatbuffers/modules"),
+            ])
+            .collect()
+    }
+
+    fn native_inputs(
+        &self,
+        args: &Arguments,
+        cwd: &Path,
+        env: &Environment,
+    ) -> Result<BTreeSet<PathBuf>> {
+        let mut files = BTreeSet::new();
+        let library = self.home.join("lib").join(&self.target.tuple);
+        let runtime = self.home.join("runtime/lib").join(&self.target.tuple);
+        for path in [&library, &runtime] {
+            collect_files(path, &mut files, |name| {
+                native_library_name(name) || name.ends_with(".lds")
+            })?;
+        }
+        if args.lto {
+            let std = self
+                .home
+                .join("modules")
+                .join(&self.target.tuple)
+                .join("std");
+            collect_files(&std, &mut files, |name| name.ends_with(".bc"))?;
+        }
+        if !matches!(args.product, Product::Shared | Product::Macro) {
+            return Ok(files);
+        }
+
+        for directory in args
+            .libraries
+            .iter()
+            .map(|path| cwd.join(path))
+            .chain(env_paths(env, "LIBRARY_PATH", cwd))
+        {
+            let mut explicit = BTreeSet::new();
+            collect_files(&directory, &mut explicit, native_library_name)?;
+            for path in explicit {
+                validate_link_input(&path)?;
+                files.insert(path);
+            }
+        }
+
+        match self.target.os {
+            "linux" => self.linux_link_inputs(args, cwd, env, &library, &mut files)?,
+            "windows" => {
+                collect_files(
+                    &self.home.join("third_party/mingw/lib"),
+                    &mut files,
+                    native_library_name,
+                )?;
+                if let Some(gcc) =
+                    find_program(&env_paths(env, "PATH", cwd), "x86_64-w64-mingw32-gcc")
+                {
+                    let root = gcc
+                        .parent()
+                        .and_then(Path::parent)
+                        .context("missing MinGW root")?;
+                    for path in ["lib", "x86_64-w64-mingw32/lib"] {
+                        collect_files(&root.join(path), &mut files, native_library_name)?;
+                    }
+                }
+            }
+            "darwin" => {
+                if args.debug || args.lto {
+                    bail!("Cangjie shared build can produce a dSYM or a linker cache");
+                }
+                let root = env_value(env, "SDKROOT")
+                    .filter(|path| Path::new(path).is_absolute())
+                    .context("Cangjie shared builds on Darwin require an explicit SDKROOT")?;
+                let lib = Path::new(root).join("usr/lib");
+                if !lib.is_dir() {
+                    bail!("missing Darwin SDK libraries");
+                }
+                collect_files(&lib, &mut files, |name| {
+                    native_library_name(name) || name.ends_with(".tbd")
+                })?;
+                collect_files(&lib.join("system"), &mut files, |name| {
+                    native_library_name(name) || name.ends_with(".tbd")
+                })?;
+                add_file(&mut files, Path::new(root).join("SDKSettings.json"))?;
+            }
+            _ => unreachable!(),
+        }
+        Ok(files)
+    }
+
+    fn linux_link_inputs(
+        &self,
+        args: &Arguments,
+        cwd: &Path,
+        env: &Environment,
+        library: &Path,
+        files: &mut BTreeSet<PathBuf>,
+    ) -> Result<()> {
+        let mut system_dirs = self.target.linux_system_dirs();
+        if !args.lto {
+            let ld =
+                find_program(&env_paths(env, "PATH", cwd), "ld").context("missing GNU linker")?;
+            validate_link_input(&ld)?;
+            let mut command = std::process::Command::new(ld);
+            command
+                .env_clear()
+                .envs(env.iter().cloned())
+                .current_dir(cwd)
+                .args([
+                    "--verbose",
+                    "-m",
+                    if self.target.arch == "aarch64" {
+                        "aarch64linux"
+                    } else {
+                        "elf_x86_64"
+                    },
+                ]);
+            let output = command.output()?;
+            if !output.status.success() || !output.stdout.starts_with(b"GNU ld ") {
+                bail!("unrecognized Cangjie system linker");
+            }
+            system_dirs.extend(link_search_dirs(std::str::from_utf8(&output.stdout)?)?);
+        }
+        for name in ["cjld.shared.lds", "discard_eh_frame.lds"] {
+            let script = library.join(name);
+            if is_file(&script)? {
+                let contents = fs::read_to_string(script)?;
+                static FILE_DIRECTIVES: LazyLock<regex::Regex> = LazyLock::new(|| {
+                    regex::Regex::new(r"\b(?:INCLUDE|INPUT|GROUP|STARTUP)[\s(]").unwrap()
+                });
+                if FILE_DIRECTIVES.is_match(&contents) {
+                    bail!("Cangjie SDK linker script references additional files");
+                }
+                system_dirs.extend(link_search_dirs(&contents)?);
+            }
+        }
+        // Some driver versions use the bare startup filenames as a fallback.
+        system_dirs.push(cwd.to_owned());
+        system_dirs.sort();
+        system_dirs.dedup();
+        let mut system = BTreeSet::new();
+        for directory in system_dirs {
+            collect_files(&directory, &mut system, |name| {
+                name.starts_with("crt") && name.ends_with(".o")
+                    || [
+                        "libc.",
+                        "libm.",
+                        "libmvec.",
+                        "libdl.",
+                        "libpthread.",
+                        "libgcc",
+                        "libstdc++.",
+                        "libc_nonshared.",
+                        "libboundscheck.",
+                        "libclang_rt-builtins.",
+                        "libcangjie-",
+                        "ld-linux-",
+                    ]
+                    .iter()
+                    .any(|prefix| name.starts_with(prefix))
+            })?;
+            for arch in directories(&directory.join("gcc"))? {
+                if arch
+                    .file_name()
+                    .is_some_and(|name| name.to_string_lossy().starts_with(self.target.arch))
+                {
+                    for version in directories(&arch)? {
+                        collect_files(&version, &mut system, |name| {
+                            name.starts_with("crt")
+                                || name.starts_with("libgcc")
+                                || name.starts_with("libstdc++.")
+                        })?;
+                    }
+                }
+            }
+        }
+        for path in &system {
+            if path
+                .file_name()
+                .is_some_and(|name| name == "libc.so" || name == "libm.so")
+            {
+                glibc_link_inputs(path, files)?;
+            }
+        }
+        files.extend(system);
+        Ok(())
+    }
+}
+
+fn link_search_dirs(contents: &str) -> Result<Vec<PathBuf>> {
+    static SEARCH_DIR: LazyLock<regex::Regex> =
+        LazyLock::new(|| regex::Regex::new(r#"SEARCH_DIR\s*\(\s*"([^"]+)"\s*\)"#).unwrap());
+    SEARCH_DIR
+        .captures_iter(contents)
+        .map(|entry| {
+            let path = entry[1].strip_prefix('=').unwrap_or(&entry[1]);
+            let path = PathBuf::from(path);
+            if !path.is_absolute() {
+                bail!("relative path in Cangjie linker search script");
+            }
+            Ok(path)
+        })
+        .collect()
+}
+
+fn glibc_link_inputs(path: &Path, files: &mut BTreeSet<PathBuf>) -> Result<()> {
+    if validate_link_input(path).is_ok() {
+        return Ok(());
+    }
+    let script = fs::read_to_string(path)?;
+    static COMMENTS: LazyLock<regex::Regex> =
+        LazyLock::new(|| regex::Regex::new(r"(?s)/\*.*?\*/").unwrap());
+    let script = COMMENTS.replace_all(&script, "");
+    for word in script.split(|c: char| c.is_whitespace() || matches!(c, '(' | ')' | ';' | ',')) {
+        if matches!(word, "" | "OUTPUT_FORMAT" | "GROUP" | "AS_NEEDED" | "INPUT")
+            || word.starts_with("elf64-")
+        {
+            continue;
+        }
+        let path = PathBuf::from(word);
+        if !path.is_absolute() {
+            bail!("unresolved input in Cangjie system linker script");
+        }
+        validate_link_input(&path)?;
+        files.insert(path);
+    }
+    Ok(())
+}
+
+fn directories(dir: &Path) -> Result<Vec<PathBuf>> {
+    let mut paths = Vec::new();
+    for entry in read_dir(dir)?.into_iter().flatten() {
+        let entry = entry?;
+        if entry.path().is_dir() {
+            paths.push(entry.path());
+        }
+    }
+    Ok(paths)
+}
+
+fn native_library_name(name: &str) -> bool {
+    [".a", ".bc", ".o", ".obj", ".lib", ".so", ".dylib", ".dll"]
+        .iter()
+        .any(|suffix| name.ends_with(suffix))
+        || name.contains(".so.")
+}
+
+fn read_dir(dir: &Path) -> Result<Option<fs::ReadDir>> {
+    match fs::read_dir(dir) {
+        Ok(entries) => Ok(Some(entries)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn collect_files(
+    dir: &Path,
+    files: &mut BTreeSet<PathBuf>,
+    matches: impl Fn(&str) -> bool,
+) -> Result<()> {
+    for entry in read_dir(dir)?.into_iter().flatten() {
+        let entry = entry?;
+        if entry.file_name().to_str().is_some_and(&matches) {
+            let path = entry.path();
+            if !path.is_dir() {
+                add_file(files, path)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn add_file(files: &mut BTreeSet<PathBuf>, path: PathBuf) -> Result<()> {
+    if is_file(&path)? {
+        files.insert(path);
+    }
+    Ok(())
+}
+
+fn is_file(path: &Path) -> Result<bool> {
+    match fs::metadata(path) {
+        Ok(metadata) => Ok(metadata.is_file()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn find_program(dirs: &[PathBuf], name: &str) -> Option<PathBuf> {
+    dirs.iter()
+        .map(|dir| dir.join(format!("{name}{}", env::consts::EXE_SUFFIX)))
+        .find(|path| {
+            fs::metadata(path).is_ok_and(|metadata| {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    metadata.is_file() && metadata.permissions().mode() & 0o111 != 0
+                }
+                #[cfg(not(unix))]
+                metadata.is_file()
+            })
+        })
+}
+
+fn file_stamp(path: &Path) -> Result<FileStamp> {
+    let metadata = fs::metadata(path)?;
+    if !metadata.is_file() {
+        bail!("Cangjie input is not a file: {}", path.display());
+    }
+    Ok(FileStamp::new(&metadata))
+}
+
+fn inputs_unchanged(
+    inputs: &BTreeMap<PathBuf, FileStamp>,
+    missing_native_inputs: &BTreeSet<PathBuf>,
+) -> bool {
+    inputs
+        .iter()
+        .all(|(path, stamp)| file_stamp(path).is_ok_and(|now| now == *stamp))
+        && missing_native_inputs.iter().all(|path| {
+            fs::symlink_metadata(path).is_err_and(|err| err.kind() == std::io::ErrorKind::NotFound)
+        })
+}
+
+fn digest_file(path: &Path) -> Result<String> {
+    if !is_file(path)? {
+        bail!("Cangjie input is not a readable file: {}", path.display());
+    }
+    Digest::reader_sync(fs::File::open(path)?)
+}
+
+fn validate_link_input(path: &Path) -> Result<()> {
+    use std::io::Read;
+
+    let mut header = [0; 16];
+    let count = fs::File::open(path)?.read(&mut header)?;
+    let header = &header[..count];
+    if header.starts_with(b"!<arch>\n")
+        || header.starts_with(b"BC\xc0\xde")
+        || header.starts_with(b"\xde\xc0\x17\x0b")
+        || (object::FileKind::parse(header).is_ok() && !header.starts_with(b"!<thin>\n"))
+    {
+        return Ok(());
+    }
+    bail!(
+        "Cangjie linker input can name external files: {}",
+        path.display()
+    );
+}
+
+fn package_name(name: &str) -> Result<&str> {
+    if !name
+        .split('.')
+        .all(|part| !part.is_empty() && part.chars().all(|c| c.is_alphanumeric() || c == '_'))
+    {
+        bail!("invalid package name in Cangjie dependency scan: {name}");
+    }
+    Ok(name)
+}
+
+fn resolve_cjo(name: &str, directories: &[PathBuf]) -> Result<Option<PathBuf>> {
+    let name = package_name(name)?;
+    let file = format!("{name}.cjo");
+    let module = name.split('.').next().unwrap();
+    for directory in directories {
+        for path in [directory.join(module).join(&file), directory.join(&file)] {
+            if is_file(&path)? {
+                return Ok(Some(path));
+            }
+        }
+    }
+    Ok(None)
+}
+
+fn resolve_imported_libraries(
+    name: &str,
+    cjo: &Path,
+    search: &[PathBuf],
+    lto: bool,
+    missing: &mut BTreeSet<PathBuf>,
+) -> Result<Vec<(PathBuf, FileStamp)>> {
+    let module = name.split('.').next().unwrap();
+    let mut names = ["a", "so", "dylib", "dll", "dll.a"]
+        .map(|ext| format!("lib{name}.{ext}"))
+        .to_vec();
+    names.extend([format!("{name}.lib"), format!("{name}.dll.a")]);
+    if lto {
+        names.push(format!("lib{name}.bc"));
+    }
+    let parent = cjo.parent().context("Cangjie interface has no parent")?;
+    let candidates: BTreeSet<_> = search
+        .iter()
+        .flat_map(|dir| [dir.clone(), dir.join(module)])
+        .chain([parent.to_owned()])
+        .flat_map(|dir| names.iter().map(move |file| dir.join(file)))
+        .collect();
+
+    let mut libraries = Vec::new();
+    for path in candidates {
+        match fs::symlink_metadata(&path) {
+            Ok(_) => {
+                let stamp = file_stamp(&path)?;
+                validate_link_input(&path)?;
+                libraries.push((path, stamp));
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                // Another candidate appearing before cache lookup or publication invalidates the resolution.
+                missing.insert(path);
+            }
+            Err(err) => return Err(err.into()),
+        }
+    }
+    if libraries.is_empty() {
+        bail!("unresolved Cangjie native library for {name}");
+    }
+    Ok(libraries)
+}
+
+fn package_scan(output: &[u8]) -> Result<Package> {
+    let mut packages = serde_json::Deserializer::from_slice(output).into_iter::<Package>();
+    let package = packages.next().context("empty Cangjie dependency scan")??;
+    package_name(&package.package)?;
+    if packages.next().is_some() {
+        bail!("expected a single package in Cangjie dependency scan");
+    }
+    Ok(package)
+}
+
+fn candidate_cjos(package: &Package, directories: &[PathBuf]) -> Result<BTreeMap<String, PathBuf>> {
+    let mut dependencies = BTreeMap::new();
+    for dependency in &package.dependencies {
+        let mut resolved = None;
+        for name in dependency.or_package.iter().chain([&dependency.package]) {
+            if name == &package.package {
+                resolved = Some((name, None));
+                break;
+            }
+            if let Some(path) = resolve_cjo(name, directories)? {
+                resolved = Some((name, Some(path)));
+                break;
+            }
+        }
+        let (name, path) = resolved
+            .with_context(|| format!("unresolved Cangjie dependency {}", dependency.package))?;
+        if let Some(path) = path {
+            dependencies.insert(name.clone(), path);
+        }
+    }
+    for (name, imports) in package.std_dependencies.iter().flatten() {
+        for name in std::iter::once(name).chain(imports) {
+            if name == &package.package || dependencies.contains_key(name) {
+                continue;
+            }
+            let path = resolve_cjo(name, directories)?
+                .with_context(|| format!("unresolved Cangjie standard dependency {name}"))?;
+            dependencies.insert(name.clone(), path);
+        }
+    }
+    Ok(dependencies)
+}
+
+fn macro_library(name: &str, cjo: &Path, sdk: &Sdk) -> Result<PathBuf> {
+    let extension = sdk.host.shared_extension();
+    let path = if let Some(name) = name.strip_prefix("std.") {
+        sdk.home
+            .join("runtime/lib")
+            .join(&sdk.host.tuple)
+            .join(format!("libcangjie-std-{name}.{extension}"))
+    } else {
+        cjo.with_file_name(format!("lib-macro_{name}.{extension}"))
+    };
+    if !is_file(&path)? {
+        bail!("unresolved Cangjie macro library {}", path.display());
+    }
+    Ok(path)
+}
+
+fn macro_native_inputs(
+    macros: BTreeSet<PathBuf>,
+    sdk: &Sdk,
+    cwd: &Path,
+    env: &Environment,
+) -> Result<BTreeSet<PathBuf>> {
+    if macros.is_empty() {
+        return Ok(macros);
+    }
+    if sdk.host.os != "linux" {
+        bail!("Cangjie macro loader search is unsupported on this host");
+    }
+    use object::read::elf::ElfFile64;
+
+    let cache = std::process::Command::new("/sbin/ldconfig")
+        .arg("-p")
+        .env_clear()
+        .env("LC_ALL", "C")
+        .output()
+        .context("could not read the system dynamic loader cache")?;
+    if !cache.status.success() {
+        bail!("could not read the system dynamic loader cache");
+    }
+    let cache = String::from_utf8(cache.stdout)?;
+    let mut cached_paths = BTreeMap::<_, Vec<_>>::new();
+    for line in cache.lines() {
+        if let Some((entry, path)) = line.split_once(" => ")
+            && let Some(name) = entry.split_whitespace().next()
+        {
+            cached_paths
+                .entry(name)
+                .or_default()
+                .push(PathBuf::from(path));
+        }
+    }
+
+    let loader_paths = env_paths(env, "LD_LIBRARY_PATH", cwd);
+    let sdk_runtime = sdk.home.join("runtime/lib").join(&sdk.host.tuple);
+    let system_paths = sdk.host.linux_system_dirs();
+    let mut pending = macros.into_iter().collect::<Vec<_>>();
+    let mut files = BTreeSet::new();
+    while let Some(path) = pending.pop() {
+        if !files.insert(path.clone()) {
+            continue;
+        }
+        let bytes = fs::read(&path)?;
+        // The loader cache can include 32-bit libraries with the same SONAME.
+        if matches!(
+            object::FileKind::parse(bytes.as_slice()),
+            Ok(object::FileKind::Elf32)
+        ) {
+            continue;
+        }
+        let object = ElfFile64::<object::Endianness>::parse(bytes.as_slice())
+            .with_context(|| format!("invalid macro library {}", path.display()))?;
+        let dynamic = object
+            .elf_section_table()
+            .dynamic_table(object.endian(), object.data())?;
+        if dynamic.is_empty() {
+            bail!("missing dynamic dependency table for {}", path.display());
+        }
+        let mut search = loader_paths.clone();
+        for entry in &dynamic {
+            if matches!(entry.tag, object::elf::DT_RPATH | object::elf::DT_RUNPATH) {
+                let origin = path
+                    .parent()
+                    .and_then(Path::to_str)
+                    .context("invalid macro origin")?;
+                for directory in std::str::from_utf8(dynamic.string(entry)?)?.split(':') {
+                    let directory = directory
+                        .replace("${ORIGIN}", origin)
+                        .replace("$ORIGIN", origin);
+                    if directory.contains('$') {
+                        bail!("unresolved dynamic loader token in {}", path.display());
+                    }
+                    search.push(cwd.join(directory));
+                }
+            }
+            if matches!(
+                entry.tag,
+                object::elf::DT_FILTER
+                    | object::elf::DT_AUXILIARY
+                    | object::elf::DT_AUDIT
+                    | object::elf::DT_DEPAUDIT
+            ) {
+                bail!("unsupported dynamic dependency in {}", path.display());
+            }
+        }
+        search.push(sdk_runtime.clone());
+        search.extend(system_paths.iter().cloned());
+        for entry in &dynamic {
+            if entry.tag != object::elf::DT_NEEDED {
+                continue;
+            }
+            let needed = std::str::from_utf8(dynamic.string(entry)?)?;
+            if needed.contains('/') || needed.contains('$') {
+                bail!("nonstandard dynamic dependency {needed}");
+            }
+            let mut found = false;
+            for directory in &search {
+                for path in std::iter::once(directory.join(needed)).chain(
+                    directories(&directory.join("glibc-hwcaps"))?
+                        .into_iter()
+                        .map(|dir| dir.join(needed)),
+                ) {
+                    if is_file(&path)? {
+                        found = true;
+                        if !files.contains(&path) {
+                            pending.push(path);
+                        }
+                    }
+                }
+            }
+            for path in cached_paths.get(needed).into_iter().flatten() {
+                if is_file(path)? {
+                    found = true;
+                    if !files.contains(path) {
+                        pending.push(path.clone());
+                    }
+                }
+            }
+            if !found {
+                bail!("unresolved Cangjie macro dependency {needed}");
+            }
+        }
+    }
+    add_file(&mut files, "/etc/ld.so.cache".into())?;
+    Ok(files)
+}
+
+impl Hasher {
+    async fn prepare<T: CommandCreatorSync>(
+        &self,
+        creator: &T,
+        cwd: &Path,
+        env: &Environment,
+        pool: &tokio::runtime::Handle,
+    ) -> Result<Prepared> {
+        for variable in [
+            "LD_PRELOAD",
+            "LD_AUDIT",
+            "LD_DEBUG_OUTPUT",
+            "LD_PROFILE",
+            "DYLD_INSERT_LIBRARIES",
+        ] {
+            if env_value(env, variable).is_some_and(|value| !value.is_empty()) {
+                bail!("Cangjie compiler uses {variable}");
+            }
+        }
+        if !self.compiler.version.contains("(cjnative)") {
+            bail!("unsupported Cangjie compiler backend");
+        }
+        let sdk = Sdk::new(&self.compiler, &self.args, cwd, env)?;
+        let paths = env_paths(env, "PATH", cwd);
+        let loader_paths = [
+            "LD_LIBRARY_PATH",
+            "DYLD_LIBRARY_PATH",
+            "DYLD_FALLBACK_LIBRARY_PATH",
+        ]
+        .into_iter()
+        .flat_map(|name| env_paths(env, name, cwd))
+        .chain(if cfg!(windows) {
+            paths.clone()
+        } else {
+            Vec::new()
+        })
+        .collect::<Vec<_>>();
+        let executable = &self.compiler.executable;
+        let args = self.args.clone();
+        let cwd_owned = cwd.to_owned();
+        let env_owned = env.to_owned();
+        let (sources, mut stamps, staging, scan_args, fingerprint) = pool
+            .spawn_blocking({
+                let compiler = self.compiler.clone();
+                let sdk = sdk.clone();
+                move || -> Result<_> {
+                    let sources = args.source_files(&cwd_owned)?;
+                    let mut stamps = BTreeMap::new();
+                    for path in sources.iter().chain([&compiler.executable]) {
+                        stamps.insert(path.clone(), file_stamp(path)?);
+                    }
+                    for dir in &args.cfg_dirs {
+                        let path = cwd_owned.join(dir).join("cfg.toml");
+                        if is_file(&path)? {
+                            stamps.insert(path.clone(), file_stamp(&path)?);
+                        }
+                    }
+                    let (staging, scan_args) =
+                        args.source_scan(&sources, &cwd_owned, &env_owned)?;
+                    let fingerprint = compiler.fingerprint(&sdk, &paths, &loader_paths)?;
+                    Ok((sources, stamps, staging, scan_args, fingerprint))
+                }
+            })
+            .await??;
+
+        let output = invoke(
+            creator,
+            executable,
+            scan_args.iter().map(OsString::as_os_str),
+            cwd,
+            env,
+        )
+        .await?;
+        drop(staging);
+        let package = package_scan(&output)?;
+        if package.is_macro != (self.args.product == Product::Macro) || !package.product {
+            bail!("Cangjie dependency scan reports a different product");
+        }
+
+        let outputs = self.args.output_files(&package, &sdk.target, cwd)?;
+        let mut search = sdk.import_dirs(&self.args, cwd, env);
+        let mut pending = candidate_cjos(&package, &search)?;
+        if self.args.test || self.args.test_only {
+            for name in [
+                "std.unittest",
+                "std.unittest.mock",
+                "std.unittest.testmacro",
+            ] {
+                let path = resolve_cjo(name, &search)?
+                    .with_context(|| format!("unresolved test dependency {name}"))?;
+                pending.insert(name.to_owned(), path);
+            }
+        }
+        if self.args.test_only {
+            let path = resolve_cjo(&package.package, &search)?
+                .context("missing production .cjo for --test-only")?;
+            pending.insert(package.package.clone(), path);
+        }
+
+        let mut dependencies = BTreeMap::new();
+        let mut macros = BTreeSet::new();
+        while let Some((name, path)) = pending.pop_first() {
+            if dependencies.contains_key(&name) {
+                continue;
+            }
+            stamps.insert(path.clone(), file_stamp(&path)?);
+            let file_digest = Digest::file(&path, pool).await?;
+            let id = (fingerprint.clone(), file_digest.clone());
+            let cached = self.compiler.scans.lock().unwrap().get(&id).cloned();
+            let dependency = if let Some(dependency) = cached {
+                dependency
+            } else {
+                let output = invoke(
+                    creator,
+                    executable,
+                    [OsStr::new("--scan-dependency"), path.as_os_str()],
+                    cwd,
+                    env,
+                )
+                .await?;
+                let dependency = package_scan(&output)?;
+                let mut scans = self.compiler.scans.lock().unwrap();
+                if scans.len() >= 4096 {
+                    scans.clear();
+                }
+                scans.insert(id, dependency.clone());
+                dependency
+            };
+            if dependency.package != name {
+                bail!(
+                    "Cangjie dependency {name} resolved to package {}",
+                    dependency.package
+                );
+            }
+            if dependency.is_macro {
+                macros.insert(macro_library(&name, &path, &sdk)?);
+            }
+            pending.extend(candidate_cjos(&dependency, &search)?);
+            dependencies.insert(name, (path, file_digest, dependency.is_macro));
+        }
+
+        let args = self.args.clone();
+        let cwd = cwd.to_owned();
+        let env = env.to_owned();
+        let compiler = self.compiler.clone();
+        pool.spawn_blocking(move || {
+            let executes_macros = !macros.is_empty() || !args.macro_libs.is_empty();
+            let contextual = executes_macros
+                || args.product == Product::Macro
+                || args.key_args.iter().any(|arg| arg == "--set-runtime-rpath");
+            let mut inputs = Vec::new();
+            for path in &sources {
+                let path_key = if args.debug {
+                    args.key_path(&fs::canonicalize(path)?, &cwd)
+                } else {
+                    args.key_path(path, &cwd)
+                };
+                inputs.push((path_key, digest_file(path)?));
+            }
+            for path in &args.extra_inputs {
+                let path = cwd.join(path);
+                if path
+                    .file_name()
+                    .and_then(OsStr::to_str)
+                    .is_some_and(native_library_name)
+                {
+                    validate_link_input(&path)?;
+                }
+                stamps.insert(path.clone(), file_stamp(&path)?);
+                inputs.push((args.key_path(&path, &cwd), digest_file(&path)?));
+            }
+            for dir in &args.cfg_dirs {
+                let path = cwd.join(dir).join("cfg.toml");
+                if is_file(&path)? != stamps.contains_key(&path) {
+                    bail!("Cangjie cfg.toml changed during dependency scanning");
+                }
+                if stamps.contains_key(&path) {
+                    inputs.push((args.key_path(&path, &cwd), digest_file(&path)?));
+                }
+            }
+            let mut native = sdk.native_inputs(&args, &cwd, &env)?;
+            let mut missing_native_inputs = BTreeSet::new();
+            let sdk_interfaces = if matches!(args.product, Product::Shared | Product::Macro) {
+                search.extend(args.libraries.iter().map(|path| cwd.join(path)));
+                search.extend(env_paths(&env, "LIBRARY_PATH", &cwd));
+                let home = fs::canonicalize(&sdk.home)?;
+                Some([
+                    home.join("modules").join(&sdk.target.tuple),
+                    home.join("third_party/flatbuffers/modules"),
+                ])
+            } else {
+                None
+            };
+            // The driver may load an interface's declaration sidecar or use its
+            // matching bitcode when importing definitions for LTO.
+            for (name, (path, digest, is_macro)) in dependencies {
+                inputs.push((args.key_path(&path, &cwd), digest));
+                add_file(&mut native, path.with_extension("cjd"))?;
+                if args.lto {
+                    add_file(&mut native, path.with_file_name(format!("lib{name}.bc")))?;
+                }
+                let Some(sdk_interfaces) = &sdk_interfaces else {
+                    continue;
+                };
+                if is_macro {
+                    continue;
+                }
+                let directory =
+                    fs::canonicalize(path.parent().context("interface has no parent")?)?;
+                let interface = fs::canonicalize(&path)?;
+                if sdk_interfaces
+                    .iter()
+                    .any(|root| directory.starts_with(root) && interface.starts_with(root))
+                {
+                    continue;
+                }
+                let libraries = resolve_imported_libraries(
+                    &name,
+                    &path,
+                    &search,
+                    args.lto,
+                    &mut missing_native_inputs,
+                )?;
+                for (library, stamp) in libraries {
+                    if outputs.iter().any(|output| output.path == library) {
+                        bail!("Cangjie output is a native dependency");
+                    }
+                    stamps.entry(library.clone()).or_insert(stamp);
+                    native.insert(library);
+                }
+            }
+            macros.extend(args.macro_libs.iter().map(|path| cwd.join(path)));
+            native.extend(macro_native_inputs(macros, &sdk, &cwd, &env)?);
+            for path in native {
+                if outputs.iter().any(|output| output.path == path) {
+                    continue;
+                }
+                if !stamps.contains_key(&path) {
+                    stamps.insert(path.clone(), file_stamp(&path)?);
+                }
+                inputs.push((args.key_path(&path, &cwd), compiler.tool_digest(&path)?));
+            }
+
+            let mut output_paths = Vec::new();
+            for output in &outputs {
+                let path = output.path.parent().context("output has no parent")?;
+                let absolute = fs::canonicalize(path)?.join(output.path.file_name().unwrap());
+                if stamps
+                    .keys()
+                    .any(|source| fs::canonicalize(source).ok().as_ref() == Some(&absolute))
+                    || is_file(&absolute)? && fs::metadata(&absolute)?.permissions().readonly()
+                {
+                    bail!("Cangjie output is an input or is read-only");
+                }
+                output_paths.push((output.key.as_str(), args.key_path(&output.path, &cwd)));
+            }
+
+            let cache_env = key_environment(&env, executes_macros);
+            let mut key = Digest::new();
+            (
+                "cangjie-v1",
+                fingerprint,
+                args.key_args.as_slice(),
+                args.responses.as_slice(),
+                package.package,
+                inputs,
+                output_paths,
+                cache_env,
+            )
+                .hash(&mut HashToDigest { digest: &mut key });
+            if contextual || (sdk.target.os == "darwin" && args.product == Product::Shared) {
+                (&cwd, &sdk.compiler_root, &sdk.home, env_value(&env, "PWD"))
+                    .hash(&mut HashToDigest { digest: &mut key });
+            }
+            if args.debug {
+                args.key_path(&cwd, &cwd)
+                    .hash(&mut HashToDigest { digest: &mut key });
+            }
+            let previous_outputs = outputs
+                .iter()
+                .map(|output| fs::metadata(&output.path).ok().as_ref().map(FileStamp::new))
+                .collect();
+            if !inputs_unchanged(&stamps, &missing_native_inputs)
+                || sources != args.source_files(&cwd)?
+            {
+                bail!("Cangjie inputs changed during dependency scanning");
+            }
+            Ok(Prepared {
+                key: key.finish(),
+                outputs,
+                previous_outputs,
+                inputs: stamps,
+                missing_native_inputs,
+                sources,
+            })
+        })
+        .await?
+    }
+}
+
+#[async_trait]
+impl<T: CommandCreatorSync> Compiler<T> for Cangjie {
+    fn kind(&self) -> CompilerKind {
+        CompilerKind::Cangjie
+    }
+
+    #[cfg(feature = "dist-client")]
+    fn get_toolchain_packager(&self) -> Box<dyn dist::pkg::ToolchainPackager> {
+        Box::new(CangjieToolchain)
+    }
+
+    fn parse_arguments(
+        &self,
+        arguments: &[OsString],
+        cwd: &Path,
+        _env: &Environment,
+    ) -> CompilerArguments<Box<dyn CompilerHasher<T>>> {
+        match parse_arguments(arguments, cwd) {
+            Ok(args) => CompilerArguments::Ok(Box::new(Hasher {
+                compiler: self.clone(),
+                args,
+                prepared: None,
+            })),
+            Err(reason) => CompilerArguments::CannotCache(reason, None),
+        }
+    }
+
+    async fn prepare_arguments(
+        &self,
+        arguments: &[OsString],
+        cwd: &Path,
+        env: &Environment,
+        creator: &T,
+        pool: &tokio::runtime::Handle,
+    ) -> CompilerArguments<Box<dyn CompilerHasher<T>>> {
+        let args = match parse_arguments(arguments, cwd) {
+            Ok(args) => args,
+            Err(reason) => return CompilerArguments::CannotCache(reason, None),
+        };
+        let mut hasher = Hasher {
+            compiler: self.clone(),
+            args,
+            prepared: None,
+        };
+        match hasher.prepare(creator, cwd, env, pool).await {
+            Ok(prepared) => {
+                hasher.prepared = Some(prepared);
+                CompilerArguments::Ok(Box::new(hasher))
+            }
+            Err(error) => {
+                debug!("Cangjie cache preparation failed: {error:#}");
+                CompilerArguments::CannotCache("Cangjie unresolved inputs or outputs", None)
+            }
+        }
+    }
+
+    fn box_clone(&self) -> Box<dyn Compiler<T>> {
+        Box::new(self.clone())
+    }
+}
+
+#[cfg(feature = "dist-client")]
+struct CangjieToolchain;
+
+#[cfg(all(
+    feature = "dist-client",
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+impl dist::pkg::ToolchainPackager for CangjieToolchain {
+    fn write_pkg(self: Box<Self>, _file: fs::File) -> Result<()> {
+        bail!("Cangjie distributed compilation is unsupported")
+    }
+}
+
+#[async_trait]
+impl<T: CommandCreatorSync> CompilerHasher<T> for Hasher {
+    async fn generate_hash_key(
+        &mut self,
+        creator: &T,
+        cwd: PathBuf,
+        env: Vec<(OsString, OsString)>,
+        _may_dist: bool,
+        pool: &tokio::runtime::Handle,
+        _rewrite_includes_only: bool,
+        _storage: Arc<dyn Storage>,
+        _cache_control: CacheControl,
+    ) -> Result<HashResult<T>> {
+        let prepared = match self.prepared.take() {
+            Some(prepared) => prepared,
+            None => self.prepare(creator, &cwd, &env, pool).await?,
+        };
+        Ok(HashResult {
+            key: prepared.key,
+            compilation: Box::new(CangjieCompilation {
+                executable: self.compiler.executable.clone(),
+                args: self.args.clone(),
+                cwd,
+                env,
+                outputs: prepared.outputs,
+                previous_outputs: prepared.previous_outputs,
+                inputs: prepared.inputs,
+                missing_native_inputs: prepared.missing_native_inputs,
+                sources: prepared.sources,
+            }),
+            weak_toolchain_key: String::new(),
+            direct_cache_type: DirectCacheType::NotAttempted,
+        })
+    }
+
+    fn color_mode(&self) -> ColorMode {
+        ColorMode::Auto
+    }
+
+    fn language(&self) -> Language {
+        Language::Cangjie
+    }
+
+    fn output_pretty(&self) -> Cow<'_, str> {
+        self.args
+            .package
+            .as_ref()
+            .or_else(|| self.args.sources.first())
+            .map_or(Cow::Borrowed("Cangjie"), |path| path.to_string_lossy())
+    }
+
+    fn box_clone(&self) -> Box<dyn CompilerHasher<T>> {
+        Box::new(self.clone())
+    }
+}
+
+impl<T: CommandCreatorSync> Compilation<T> for CangjieCompilation {
+    fn generate_compile_commands(
+        &self,
+        _path_transformer: &mut dist::PathTransformer,
+        _rewrite_includes_only: bool,
+    ) -> Result<(
+        Box<dyn CompileCommand<T>>,
+        Option<dist::CompileCommand>,
+        Cacheable,
+    )> {
+        Ok((
+            CCompileCommand::new(SingleCompileCommand {
+                executable: self.executable.clone(),
+                arguments: self.args.command.clone(),
+                env_vars: self.env.clone(),
+                cwd: self.cwd.clone(),
+                share_jobserver: false,
+            }),
+            None,
+            Cacheable::Yes,
+        ))
+    }
+
+    #[cfg(feature = "dist-client")]
+    fn into_dist_packagers(
+        self: Box<Self>,
+        _path_transformer: dist::PathTransformer,
+    ) -> Result<super::DistPackagers> {
+        bail!("Cangjie distributed compilation is unsupported")
+    }
+
+    fn outputs(&self) -> Box<dyn Iterator<Item = FileObjectSource> + '_> {
+        Box::new(self.outputs.iter().cloned())
+    }
+
+    fn stage_cached_outputs(&self) -> bool {
+        true
+    }
+
+    fn cache_inputs_unchanged(&self) -> bool {
+        inputs_unchanged(&self.inputs, &self.missing_native_inputs)
+            && self
+                .args
+                .source_files(&self.cwd)
+                .is_ok_and(|sources| sources == self.sources)
+    }
+
+    fn validate_local_outputs(&self, output: &std::process::Output) -> bool {
+        let cwd = self.cwd.as_os_str().as_encoded_bytes();
+        if memchr::memmem::find(&output.stdout, cwd).is_some()
+            || memchr::memmem::find(&output.stderr, cwd).is_some()
+        {
+            return false;
+        }
+        self.outputs
+            .iter()
+            .zip(&self.previous_outputs)
+            .all(
+                |(output, previous)| match fs::symlink_metadata(&output.path) {
+                    Ok(metadata) => {
+                        metadata.is_file() && Some(FileStamp::new(&metadata)) != *previous
+                    }
+                    Err(error) => output.optional && error.kind() == std::io::ErrorKind::NotFound,
+                },
+            )
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+    use crate::cache::{CacheRead, CacheWrite, DecompressionFailure};
+    use crate::mock_command::{MockChild, exit_status};
+    use crate::test::utils::{new_creator, next_command_calls};
+    use std::io::Cursor;
+
+    const VERSION: &str = "Cangjie Compiler: 1.3.0-alpha.20260925001050 (cjnative)\nTarget: x86_64-unknown-linux-gnu\n";
+    const ROOT_SCAN: &str = r#"{"package":"build.app","isMacro":false,"dependencies":[{"package":"build.dep","orPackage":"build.dep.answer","isStd":false}],"std-dependencies":[],"product":true}"#;
+    const DEP_SCAN: &str = r#"{"package":"build.dep","isMacro":false,"dependencies":[{"package":"build.leaf"}],"std-dependencies":[],"product":true}"#;
+    const LEAF_SCAN: &str = r#"{"package":"build.leaf","isMacro":false,"dependencies":[],"std-dependencies":[],"product":true}"#;
+
+    fn args(values: &[&str]) -> Vec<OsString> {
+        values.iter().map(OsString::from).collect()
+    }
+
+    fn parse(values: &[&str], cwd: &Path) -> Arguments {
+        parse_arguments(&args(values), cwd).unwrap()
+    }
+
+    fn linux_target() -> Target {
+        Target {
+            os: "linux",
+            arch: "x86_64",
+            tuple: "linux_x86_64_cjnative".into(),
+        }
+    }
+
+    fn fixture() -> (TempDir, Cangjie) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        for path in [
+            "bin",
+            "pkg",
+            "import",
+            "modules/linux_x86_64_cjnative",
+            "runtime/lib/linux_x86_64_cjnative",
+        ] {
+            fs::create_dir_all(root.join(path)).unwrap();
+        }
+        let executable = root.join("bin/cjc");
+        fs::write(&executable, "driver").unwrap();
+        let compiler = Cangjie {
+            executable,
+            host: "x86_64-unknown-linux-gnu".into(),
+            version: VERSION.into(),
+            digests: Arc::default(),
+            scans: Arc::default(),
+        };
+        (dir, compiler)
+    }
+
+    #[tokio::test]
+    async fn detects_named_drivers_by_version() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["cjc", "cjc.exe", "cjc-stage0", "cjc-stage0.exe"] {
+            let path = dir.path().join(name);
+            let creator = new_creator();
+            next_command_calls(&creator, |args| {
+                assert_eq!(args, [OsStr::new("--version")]);
+                Ok(MockChild::new(exit_status(0), VERSION, ""))
+            });
+            assert!(Cangjie::is_executable(&path));
+            let compiler = Cangjie::detect(&creator, &path, dir.path(), &[])
+                .await
+                .unwrap();
+            assert_eq!(compiler.host, "x86_64-unknown-linux-gnu");
+        }
+
+        let creator = new_creator();
+        next_command_calls(&creator, |_| {
+            Ok(MockChild::new(exit_status(0), "clang version 20", ""))
+        });
+        assert!(
+            Cangjie::detect(&creator, &dir.path().join("cjc"), dir.path(), &[])
+                .await
+                .is_err()
+        );
+        assert!(!Cangjie::is_executable(Path::new("cjc-frontend")));
+    }
+
+    #[test]
+    fn passes_through_queries_and_unknown_or_external_linking() {
+        let dir = tempfile::tempdir().unwrap();
+        for option in [
+            "--version",
+            "-v",
+            "--help",
+            "-h",
+            "--scan-dependency",
+            "--parse-ast",
+            "--dump-chir",
+            "--print-target",
+            "--output-type=exe",
+            "-lfoo",
+            "--link-option=-Wl,script.ld",
+            "--incremental-compile",
+            "--save-temps=.",
+            "--plugin=tool.so",
+            "--future-option",
+            "--target-cpu=native",
+            "--package=pkg",
+            "-ppkg",
+        ] {
+            assert!(
+                parse_arguments(
+                    &args(&["-p", "pkg", "--output-type=staticlib", option]),
+                    dir.path()
+                )
+                .is_err(),
+                "{option}"
+            );
+        }
+        assert_eq!(
+            parse_arguments(&args(&["-p", "pkg"]), dir.path()).unwrap_err(),
+            "Cangjie executable linking"
+        );
+        assert!(
+            parse_arguments(
+                &args(&["-p", "pkg", "file.cj", "--output-type=staticlib"]),
+                dir.path()
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn package_sources_match_test_mode_and_are_sorted() {
+        let (dir, _) = fixture();
+        let cwd = dir.path();
+        for file in ["pkg/b.cj", "pkg/a.cj", "pkg/a_test.cj", "pkg/z.txt"] {
+            fs::write(cwd.join(file), b"").unwrap();
+        }
+        fs::create_dir(cwd.join("pkg/child")).unwrap();
+        fs::write(cwd.join("pkg/child/nested.cj"), b"").unwrap();
+        let opts = ["--package", "./pkg", "--output-type=staticlib"];
+        let selected = |flags: &[&str]| {
+            parse(&[opts.as_slice(), flags].concat(), cwd)
+                .source_files(cwd)
+                .unwrap()
+                .iter()
+                .map(|path| path.file_name().unwrap().to_owned())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(selected(&[]), args(&["a.cj", "b.cj"]));
+        assert_eq!(selected(&["--test"]), args(&["a.cj", "a_test.cj", "b.cj"]));
+        assert_eq!(selected(&["--test-only"]), args(&["a_test.cj"]));
+    }
+
+    #[test]
+    fn explicit_sources_are_scanned_in_isolation() {
+        let (dir, _) = fixture();
+        let cwd = dir.path();
+        fs::write(cwd.join("pkg/a.cj"), "package build.app").unwrap();
+        fs::write(cwd.join("pkg/unrelated.cj"), "package unrelated").unwrap();
+        let parsed = parse(
+            &[
+                "pkg/a.cj",
+                "--output-type=staticlib",
+                "--cfg=feature=true",
+                "-g",
+                "--import-path=import",
+            ],
+            cwd,
+        );
+        let (staging, scan) = parsed
+            .source_scan(&parsed.source_files(cwd).unwrap(), cwd, &[])
+            .unwrap();
+        let staging = staging.unwrap();
+        assert_eq!(
+            fs::read(staging.path().join("a.cj")).unwrap(),
+            b"package build.app"
+        );
+        assert!(!staging.path().join("unrelated.cj").exists());
+        for expected in [
+            "--cfg",
+            "feature=true",
+            "-g",
+            "--import-path",
+            "import",
+            "--scan-dependency",
+            "-p",
+        ] {
+            assert!(scan.iter().any(|arg| arg == expected), "{expected}");
+        }
+    }
+
+    #[test]
+    fn expands_nested_response_files_and_hashes_their_bytes() {
+        let (dir, compiler) = fixture();
+        let cwd = dir.path();
+        fs::write(cwd.join("outer.rsp"), "@inner.rsp --no-sub-pkg").unwrap();
+        fs::write(
+            cwd.join("inner.rsp"),
+            "-p \"package with spaces\" --output-type=staticlib",
+        )
+        .unwrap();
+        let parsed = parse(&["@outer.rsp"], cwd);
+        assert_eq!(
+            parsed.package.as_deref(),
+            Some(Path::new("package with spaces"))
+        );
+        assert_eq!(parsed.responses.len(), 2);
+        assert_eq!(
+            expand_local_response_files(&compiler.executable, args(&["@outer.rsp"]), cwd),
+            parsed.command
+        );
+
+        fs::write(
+            cwd.join("inner.rsp"),
+            "-p \"package with spaces\" --output-type=staticlib\n",
+        )
+        .unwrap();
+        let changed = parse(&["@outer.rsp"], cwd);
+        assert_eq!(parsed.key_args, changed.key_args);
+        assert_ne!(parsed.responses, changed.responses);
+        fs::write(cwd.join("inner.rsp"), "@outer.rsp").unwrap();
+        assert!(parse_arguments(&args(&["@outer.rsp"]), cwd).is_err());
+    }
+
+    #[test]
+    fn expands_windows_response_paths() {
+        let (dir, compiler) = fixture();
+        let cwd = dir.path();
+        let contents =
+            r#"C:\work\pkg\a.cj "C:\Program Files\pkg\a.cj" "C:\dir with space\\" "a\"b""#;
+        fs::write(cwd.join("args.rsp"), contents).unwrap();
+        let command = args(&["@args.rsp"]);
+        let expected = args(&[
+            r"C:\work\pkg\a.cj",
+            r"C:\Program Files\pkg\a.cj",
+            r"C:\dir with space\",
+            "a\"b",
+        ]);
+        let mut expanded = Vec::new();
+        let mut responses = Vec::new();
+        expand_response_files(&command, cwd, true, 0, &mut expanded, &mut responses).unwrap();
+        assert_eq!(expanded, expected);
+        assert_eq!(responses.len(), 1);
+        if cfg!(windows) {
+            assert_eq!(
+                expand_local_response_files(&compiler.executable, command, cwd),
+                expected
+            );
+        }
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn expands_posix_response_escapes() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path();
+        fs::write(
+            cwd.join("args.rsp"),
+            r"--output-type=staticlib pkg\ with\ spaces/a.cj 'pkg/b.cj'",
+        )
+        .unwrap();
+        let parsed = parse(&["@args.rsp"], cwd);
+        assert_eq!(
+            parsed.sources,
+            [
+                PathBuf::from("pkg with spaces/a.cj"),
+                PathBuf::from("pkg/b.cj")
+            ]
+        );
+    }
+
+    #[test]
+    fn recognizes_mingw_target() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir_all(dir.path().join("modules/windows_x86_64_cjnative")).unwrap();
+        for triple in ["x86_64-w64-mingw32", "x86_64-pc-windows-gnu"] {
+            let target = Target::new(triple, dir.path()).unwrap();
+            assert_eq!(target.os, "windows");
+            assert_eq!(target.tuple, "windows_x86_64_cjnative");
+            assert_eq!(target.shared_extension(), "dll");
+        }
+    }
+
+    #[test]
+    fn predicts_primary_and_interface_paths() {
+        let (dir, _) = fixture();
+        let cwd = dir.path();
+        fs::create_dir_all(cwd.join("out/nested")).unwrap();
+        let package = package_scan(ROOT_SCAN.as_bytes()).unwrap();
+        let mut target = linux_target();
+        let paths = |command: &[&str], package: &Package, target: &Target| {
+            parse(command, cwd)
+                .output_files(package, target, cwd)
+                .unwrap()
+                .into_iter()
+                .map(|source| source.path.strip_prefix(cwd).unwrap().to_owned())
+                .collect::<Vec<_>>()
+        };
+        let expected = |product, interface| [PathBuf::from(product), PathBuf::from(interface)];
+        for (extra, product) in [
+            (vec!["--output-type=staticlib"], "libbuild.app.a"),
+            (vec!["--output-type=dylib"], "libbuild.app.so"),
+            (vec!["--output-type=obj", "--experimental"], "build.app.o"),
+            (
+                vec!["--output-type=chir", "--experimental"],
+                "build.app.chir",
+            ),
+            (vec!["--output-type=bc"], "build.app.bc"),
+            (
+                vec!["--output-type=staticlib", "--lto=thin"],
+                "libbuild.app.bc",
+            ),
+            (vec!["--compile-macro"], "lib-macro_build.app.so"),
+        ] {
+            assert_eq!(
+                paths(&[&["-p", "pkg"][..], &extra].concat(), &package, &target),
+                expected(product, "build.app.cjo")
+            );
+        }
+        assert_eq!(
+            paths(
+                &[
+                    "-p",
+                    "pkg",
+                    "--output-type=staticlib",
+                    "-o",
+                    "out/nested/name"
+                ],
+                &package,
+                &target
+            ),
+            expected("out/nested/name", "out/nested/build.app.cjo")
+        );
+        assert_eq!(
+            paths(
+                &[
+                    "-p",
+                    "pkg",
+                    "--output-type=staticlib",
+                    "--output-dir=out",
+                    "-o",
+                    "nested/name"
+                ],
+                &package,
+                &target
+            ),
+            expected("out/nested/name", "out/build.app.cjo")
+        );
+        assert_eq!(
+            paths(
+                &[
+                    "-p",
+                    "pkg",
+                    "--output-type=staticlib",
+                    "--output-dir=out",
+                    "-o",
+                    "nested"
+                ],
+                &package,
+                &target
+            ),
+            expected("out/nested/libbuild.app.a", "out/build.app.cjo")
+        );
+        assert_eq!(
+            paths(
+                &["-p", "pkg", "--output-type=staticlib", "--test-only"],
+                &package,
+                &target
+            ),
+            expected("libbuild.app$test.a", "build.app$test.cjo")
+        );
+        target.os = "darwin";
+        assert_eq!(
+            paths(&["-p", "pkg", "--output-type=dylib"], &package, &target),
+            expected("libbuild.app.dylib", "build.app.cjo")
+        );
+        target.os = "windows";
+        assert_eq!(
+            paths(&["-p", "pkg", "--output-type=dylib"], &package, &target),
+            ["libbuild.app.dll", "build.app.lib", "build.app.cjo"].map(PathBuf::from)
+        );
+    }
+
+    #[test]
+    fn respects_cjo_search_order_and_long_import_name() {
+        let (dir, _) = fixture();
+        let cwd = dir.path();
+        let search = [cwd.join("import"), cwd.to_owned()];
+        fs::create_dir(cwd.join("import/build")).unwrap();
+        fs::write(cwd.join("import/build.dep.cjo"), b"flat").unwrap();
+        fs::write(cwd.join("import/build/build.dep.cjo"), b"nested").unwrap();
+
+        let package = package_scan(ROOT_SCAN.as_bytes()).unwrap();
+        let deps = candidate_cjos(&package, &search).unwrap();
+        assert_eq!(deps["build.dep"], cwd.join("import/build/build.dep.cjo"));
+        fs::write(cwd.join("build.dep.answer.cjo"), b"long").unwrap();
+        let deps = candidate_cjos(&package, &search).unwrap();
+        assert_eq!(deps["build.dep.answer"], cwd.join("build.dep.answer.cjo"));
+        assert!(package_name("../bad").is_err());
+        assert!(package_scan([ROOT_SCAN, LEAF_SCAN].join("\n").as_bytes()).is_err());
+    }
+
+    #[test]
+    fn fingerprints_driver_frontend_runtime_and_version() {
+        let (dir, mut compiler) = fixture();
+        let cwd = dir.path();
+        let args = parse(&["-p", "pkg", "--output-type=staticlib"], cwd);
+        let sdk = Sdk::new(&compiler, &args, cwd, &[]).unwrap();
+        let mut key = compiler.fingerprint(&sdk, &[], &[]).unwrap();
+        let frontend = format!("bin/cjc-frontend{}", env::consts::EXE_SUFFIX);
+        for path in [
+            "bin/cjc",
+            &frontend,
+            "runtime/lib/linux_x86_64_cjnative/libcangjie-runtime.so",
+        ] {
+            fs::write(cwd.join(path), "replacement").unwrap();
+            let next = compiler.fingerprint(&sdk, &[], &[]).unwrap();
+            assert_ne!(key, next, "{path}");
+            key = next;
+        }
+        compiler.version.push_str("other build");
+        assert_ne!(key, compiler.fingerprint(&sdk, &[], &[]).unwrap());
+        let other = cwd.join("bin/cjc-stage0");
+        fs::copy(&compiler.executable, &other).unwrap();
+        let previous = compiler.fingerprint(&sdk, &[], &[]).unwrap();
+        compiler.executable = other;
+        assert_ne!(previous, compiler.fingerprint(&sdk, &[], &[]).unwrap());
+    }
+
+    #[test]
+    fn tracks_gnu_search_directories_and_system_script_inputs() {
+        let dir = tempfile::tempdir().unwrap();
+        let archive = dir.path().join("libnative.a");
+        let script = dir.path().join("libc.so");
+        fs::write(&archive, b"!<arch>\n").unwrap();
+        fs::write(
+            &script,
+            format!("/* GNU ld script */ GROUP ( {} )", archive.display()),
+        )
+        .unwrap();
+        let mut inputs = BTreeSet::new();
+        if !archive.to_string_lossy().contains(char::is_whitespace) {
+            glibc_link_inputs(&script, &mut inputs).unwrap();
+            assert_eq!(inputs, BTreeSet::from([archive]));
+        }
+        fs::write(&script, "GROUP ( -lunknown )").unwrap();
+        assert!(glibc_link_inputs(&script, &mut inputs).is_err());
+        let contents = format!("SEARCH_DIR(\"={}\");", dir.path().display());
+        assert_eq!(link_search_dirs(&contents).unwrap(), [dir.path()]);
+        assert!(link_search_dirs(r#"SEARCH_DIR("relative")"#).is_err());
+    }
+
+    #[test]
+    fn keys_include_compiler_environment_without_ci_run_identity() {
+        let env = [
+            ("GITHUB_RUN_ID".into(), "123".into()),
+            ("SCCACHE_SERVER_PORT".into(), "23456".into()),
+            ("CANGJIE_PATH".into(), "imports".into()),
+            ("PATH".into(), "bin".into()),
+        ];
+        assert_eq!(key_environment(&env, false), vec![&env[2], &env[3]]);
+        assert_eq!(key_environment(&env, true), vec![&env[2], &env[0], &env[3]]);
+    }
+
+    async fn prepare_with_scan(
+        compiler: &Cangjie,
+        cwd: &Path,
+        options: &[&str],
+        env: &Environment,
+        scan: &str,
+    ) -> Result<Prepared> {
+        let creator = new_creator();
+        let scan = scan.to_owned();
+        next_command_calls(&creator, move |args| {
+            assert!(args.iter().any(|arg| arg == "--scan-dependency"));
+            Ok(MockChild::new(exit_status(0), &scan, ""))
+        });
+        let parsed = parse(options, cwd);
+        Hasher {
+            compiler: compiler.clone(),
+            args: parsed,
+            prepared: None,
+        }
+        .prepare(&creator, cwd, env, &tokio::runtime::Handle::current())
+        .await
+    }
+
+    async fn prepared_key(compiler: &Cangjie, cwd: &Path, options: &[&str]) -> String {
+        prepare_with_scan(compiler, cwd, options, &[], ROOT_SCAN)
+            .await
+            .unwrap()
+            .key
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cache_key_tracks_symlinked_package_sources() {
+        let (dir, compiler) = fixture();
+        let cwd = dir.path();
+        let target = cwd.join("source.cj");
+        let link = cwd.join("pkg/linked.cj");
+        fs::write(cwd.join("pkg/a.cj"), b"package build.leaf").unwrap();
+        fs::write(&target, b"source one").unwrap();
+        std::os::unix::fs::symlink("../source.cj", &link).unwrap();
+        let options = ["-p", "pkg", "--output-type=staticlib"];
+        let first = prepare_with_scan(&compiler, cwd, &options, &[], LEAF_SCAN)
+            .await
+            .unwrap();
+        assert!(first.sources.contains(&link));
+        assert!(first.inputs.contains_key(&link));
+        fs::write(&target, b"source two").unwrap();
+        let second = prepare_with_scan(&compiler, cwd, &options, &[], LEAF_SCAN)
+            .await
+            .unwrap();
+        assert_ne!(first.key, second.key);
+
+        fs::remove_file(target).unwrap();
+        let result = compiler
+            .prepare_arguments(
+                &args(&options),
+                cwd,
+                &[],
+                &new_creator(),
+                &tokio::runtime::Handle::current(),
+            )
+            .await;
+        assert!(matches!(result, CompilerArguments::CannotCache(..)));
+    }
+
+    #[tokio::test]
+    async fn shared_and_macro_keys_track_imported_native_libraries() {
+        let (dir, mut compiler) = fixture();
+        let cwd = dir.path();
+        compiler.host = "x86_64-w64-mingw32".into();
+        fs::create_dir_all(cwd.join("modules/windows_x86_64_cjnative")).unwrap();
+        fs::write(cwd.join("pkg/a.cj"), b"source").unwrap();
+        let cjo = cwd.join("import/build.dep.cjo");
+        fs::write(&cjo, b"interface").unwrap();
+        let archive = cwd.join("import/libbuild.dep.a");
+        let alternate = cwd.join("build.dep.dll.a");
+        let mut descriptor = package_scan(DEP_SCAN.as_bytes()).unwrap();
+        descriptor.dependencies.clear();
+        for (product, scan) in [
+            ("--output-type=dylib", ROOT_SCAN.to_owned()),
+            (
+                "--compile-macro",
+                ROOT_SCAN.replace("\"isMacro\":false", "\"isMacro\":true"),
+            ),
+        ] {
+            let mut options = vec!["-p", "pkg", product];
+            let env = if product == "--compile-macro" {
+                vec![("CANGJIE_PATH".into(), "import".into())]
+            } else {
+                options.push("--import-path=import");
+                Vec::new()
+            };
+            let sdk = Sdk::new(&compiler, &parse(&options, cwd), cwd, &env).unwrap();
+            let fingerprint = compiler.fingerprint(&sdk, &[], &[]).unwrap();
+            compiler.scans.lock().unwrap().insert(
+                (fingerprint, digest_file(&cjo).unwrap()),
+                descriptor.clone(),
+            );
+            fs::write(&archive, b"!<arch>\nfirst").unwrap();
+            let first = prepare_with_scan(&compiler, cwd, &options, &env, &scan)
+                .await
+                .unwrap();
+            assert!(first.inputs.contains_key(&archive));
+            fs::write(&archive, b"!<arch>\nsecond").unwrap();
+            let second = prepare_with_scan(&compiler, cwd, &options, &env, &scan)
+                .await
+                .unwrap();
+            assert_ne!(first.key, second.key);
+            assert_eq!(fs::read(&cjo).unwrap(), b"interface");
+
+            fs::write(&alternate, b"!<arch>\n").unwrap();
+            assert!(!inputs_unchanged(
+                &second.inputs,
+                &second.missing_native_inputs
+            ));
+            let third = prepare_with_scan(&compiler, cwd, &options, &env, &scan)
+                .await
+                .unwrap();
+            assert!(third.inputs.contains_key(&archive));
+            assert!(third.inputs.contains_key(&alternate));
+            assert_ne!(second.key, third.key);
+            fs::remove_file(&alternate).unwrap();
+            fs::write(&archive, b"INPUT ( elsewhere.a )").unwrap();
+            assert!(
+                prepare_with_scan(&compiler, cwd, &options, &env, &scan)
+                    .await
+                    .err()
+                    .unwrap()
+                    .to_string()
+                    .contains("can name external files")
+            );
+            fs::remove_file(&archive).unwrap();
+            assert!(
+                prepare_with_scan(&compiler, cwd, &options, &env, &scan)
+                    .await
+                    .err()
+                    .unwrap()
+                    .to_string()
+                    .contains("unresolved Cangjie native library")
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn cache_key_tracks_sources_transitive_interfaces_flags_and_link_inputs() {
+        let (dir, compiler) = fixture();
+        let cwd = dir.path();
+        let options = [
+            "-p",
+            "pkg",
+            "--output-type=staticlib",
+            "--import-path",
+            "import",
+            "link.a",
+        ];
+        for (file, bytes) in [
+            ("pkg/a.cj", b"source one".as_slice()),
+            ("import/build.dep.cjo", b"direct dependency"),
+            ("import/build.leaf.cjo", b"transitive dependency"),
+            ("import/unrelated.cjo", b"unrelated"),
+            ("link.a", b"!<arch>\n"),
+        ] {
+            fs::write(cwd.join(file), bytes).unwrap();
+        }
+        // Seed the scan cache with the driver descriptors for this fixture.
+        let sdk = Sdk::new(&compiler, &parse(&options, cwd), cwd, &[]).unwrap();
+        let fingerprint = compiler.fingerprint(&sdk, &[], &[]).unwrap();
+        for (path, scan) in [
+            ("import/build.dep.cjo", DEP_SCAN),
+            ("import/build.leaf.cjo", LEAF_SCAN),
+        ] {
+            compiler.scans.lock().unwrap().insert(
+                (fingerprint.clone(), digest_file(&cwd.join(path)).unwrap()),
+                package_scan(scan.as_bytes()).unwrap(),
+            );
+        }
+        let original = prepared_key(&compiler, cwd, &options).await;
+        fs::write(cwd.join("import/unrelated.cjo"), b"edited unrelated").unwrap();
+        assert_eq!(original, prepared_key(&compiler, cwd, &options).await);
+        fs::write(cwd.join("pkg/a.cj"), b"edited source").unwrap();
+        let edited = prepared_key(&compiler, cwd, &options).await;
+        assert_ne!(original, edited);
+        let optimized = prepared_key(&compiler, cwd, &[&options[..], &["-O2"]].concat()).await;
+        assert_ne!(optimized, edited);
+
+        let leaf = cwd.join("import/build.leaf.cjo");
+        fs::write(&leaf, b"edited leaf").unwrap();
+        compiler.scans.lock().unwrap().insert(
+            (fingerprint, digest_file(&leaf).unwrap()),
+            package_scan(LEAF_SCAN.as_bytes()).unwrap(),
+        );
+        let transitive = prepared_key(&compiler, cwd, &options).await;
+        assert_ne!(transitive, edited);
+        fs::write(cwd.join("link.a"), b"!<arch>\ncontent").unwrap();
+        assert_ne!(transitive, prepared_key(&compiler, cwd, &options).await);
+    }
+
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    #[tokio::test]
+    async fn cache_key_tracks_the_loaded_macro_binary() {
+        use std::io::Write;
+
+        let (dir, compiler) = fixture();
+        let cwd = dir.path();
+        let options = [
+            "-p",
+            "pkg",
+            "--output-type=staticlib",
+            "--import-path=import",
+        ];
+        fs::write(cwd.join("pkg/a.cj"), b"macro user").unwrap();
+        let cjo = cwd.join("import/build.dep.cjo");
+        fs::write(&cjo, b"macro interface").unwrap();
+        let library = cwd.join("import/lib-macro_build.dep.so");
+        // The test executable supplies a host ELF dynamic table without a
+        // build-time fixture compiler or platform-specific binary blob.
+        fs::copy(env::current_exe().unwrap(), &library).unwrap();
+
+        let sdk = Sdk::new(&compiler, &parse(&options, cwd), cwd, &[]).unwrap();
+        let fingerprint = compiler.fingerprint(&sdk, &[], &[]).unwrap();
+        let mut descriptor = package_scan(DEP_SCAN.as_bytes()).unwrap();
+        descriptor.is_macro = true;
+        descriptor.dependencies.clear();
+        compiler
+            .scans
+            .lock()
+            .unwrap()
+            .insert((fingerprint, digest_file(&cjo).unwrap()), descriptor);
+        let original = prepared_key(&compiler, cwd, &options).await;
+        fs::OpenOptions::new()
+            .append(true)
+            .open(library)
+            .unwrap()
+            .write_all(b"changed macro")
+            .unwrap();
+        assert_ne!(original, prepared_key(&compiler, cwd, &options).await);
+    }
+
+    #[test]
+    fn retains_debug_paths_unless_trimpath_covers_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path();
+        let plain = parse(&["-p", "pkg", "--output-type=staticlib"], cwd);
+        assert_eq!(
+            plain.key_path(&cwd.join("pkg/a.cj"), cwd),
+            Path::new("pkg/a.cj")
+        );
+        let debug = parse(&["-p", "pkg", "--output-type=staticlib", "-g"], cwd);
+        assert_eq!(
+            debug.key_path(&cwd.join("pkg/a.cj"), cwd),
+            cwd.join("pkg/a.cj")
+        );
+        let mapped = parse(
+            &[
+                "-p",
+                "pkg",
+                "--output-type=staticlib",
+                "-g",
+                "--trimpath",
+                cwd.to_str().unwrap(),
+            ],
+            cwd,
+        );
+        assert_eq!(
+            mapped.key_path(&cwd.join("pkg/a.cj"), cwd),
+            Path::new("pkg/a.cj")
+        );
+        assert_eq!(mapped.key_path(cwd, cwd), Path::new(""));
+    }
+
+    #[tokio::test]
+    async fn archive_restores_all_outputs_and_checks_every_entry_before_publishing() {
+        let (dir, _) = fixture();
+        let cwd = dir.path();
+        let args = parse(&["-p", "pkg", "--output-type=staticlib"], cwd);
+        let files = args
+            .output_files(
+                &package_scan(ROOT_SCAN.as_bytes()).unwrap(),
+                &linux_target(),
+                cwd,
+            )
+            .unwrap();
+        let pool = tokio::runtime::Handle::current();
+        for file in &files {
+            fs::write(&file.path, file.key.as_bytes()).unwrap();
+        }
+        let archive = CacheWrite::from_objects(files.clone(), &pool)
+            .await
+            .unwrap()
+            .finish()
+            .unwrap();
+        for file in &files {
+            fs::remove_file(&file.path).unwrap();
+        }
+        CacheRead::from(Cursor::new(archive))
+            .unwrap()
+            .extract_staged_objects(files.clone(), &pool)
+            .await
+            .unwrap();
+        for file in &files {
+            assert_eq!(fs::read(&file.path).unwrap(), file.key.as_bytes());
+        }
+
+        let incomplete = CacheWrite::from_objects(vec![files[0].clone()], &pool)
+            .await
+            .unwrap()
+            .finish()
+            .unwrap();
+        fs::write(&files[0].path, b"existing product").unwrap();
+        let error = CacheRead::from(Cursor::new(incomplete))
+            .unwrap()
+            .extract_staged_objects(files.clone(), &pool)
+            .await
+            .unwrap_err();
+        assert!(error.is::<DecompressionFailure>());
+        assert_eq!(fs::read(&files[0].path).unwrap(), b"existing product");
+        assert_eq!(fs::read(&files[1].path).unwrap(), b"interface");
+    }
+}

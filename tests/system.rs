@@ -3109,3 +3109,212 @@ fn test_direct_mode_stats(compiler: Compiler, tempdir: &Path) {
         assert_eq!(&2, info.stats.direct_cache_misses.get("C/C++").unwrap());
     });
 }
+
+#[test]
+fn cangjie_static_library_cache() {
+    let Ok(compiler) = which("cjc") else {
+        eprintln!("cjc SDK unavailable; skipping Cangjie system test");
+        return;
+    };
+    let tempdir = tempfile::tempdir().unwrap();
+    let cwd = tempdir.path();
+    let cache = cwd.join("cache");
+    let make_command = || {
+        let mut command = sccache_command();
+        command.current_dir(cwd).env("SCCACHE_DIR", &cache);
+        command
+    };
+    let compile = || {
+        make_command()
+            .arg(&compiler)
+            .args(["-p", "pkg", "--output-type=staticlib", "--import-path=deps"])
+            .assert()
+            .success();
+    };
+    let build_dependency = |value| {
+        write_source(
+            &cwd.join("dep"),
+            "dep.cj",
+            &format!("package example.dep\npublic const value: Int64 = {value}\n"),
+        );
+        Command::new(&compiler)
+            .current_dir(cwd)
+            .args(["-p", "dep", "--output-type=staticlib", "--output-dir=deps"])
+            .assert()
+            .success();
+    };
+    let source = |value| {
+        write_source(
+            &cwd.join("pkg"),
+            "pkg.cj",
+            &format!(
+                "package example.pkg\nimport example.dep.value\npublic func answer(): Int64 {{ value + {value} }}\n"
+            ),
+        );
+    };
+    let stats = |requests, hits, misses| {
+        get_stats(move |info| {
+            assert_eq!(info.stats.compile_requests, requests);
+            assert_eq!(info.stats.cache_hits.all(), hits);
+            assert_eq!(info.stats.cache_misses.all(), misses);
+        });
+    };
+
+    for path in ["pkg", "dep", "deps"] {
+        fs::create_dir(cwd.join(path)).unwrap();
+    }
+    build_dependency(1);
+    source(1);
+    compile();
+    stats(1, 0, 1);
+    let artifacts = ["libexample.pkg.a", "example.pkg.cjo"].map(|file| {
+        let path = cwd.join(file);
+        let contents = fs::read(&path).unwrap();
+        fs::remove_file(&path).unwrap();
+        (path, contents)
+    });
+    compile();
+    stats(2, 1, 1);
+    for (path, contents) in artifacts {
+        assert_eq!(fs::read(path).unwrap(), contents);
+    }
+    source(2);
+    compile();
+    stats(3, 1, 2);
+    build_dependency(2);
+    compile();
+    stats(4, 1, 3);
+    for query in [
+        &["--version"][..],
+        &["--scan-dependency", "-p", "pkg", "--import-path=deps"],
+    ] {
+        let expected = Command::new(&compiler)
+            .current_dir(cwd)
+            .args(query)
+            .output()
+            .unwrap();
+        assert!(expected.status.success());
+        make_command()
+            .arg(&compiler)
+            .args(query)
+            .assert()
+            .success()
+            .stdout(expected.stdout);
+    }
+    stats(6, 1, 3);
+    assert!(stop_local_daemon());
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[test_case("--output-type=dylib", "libapp.so", "package app\nimport dep.value\npublic func answer(): Int64 { value() }\n"; "dylib")]
+#[test_case("--compile-macro", "lib-macro_app.so", "macro package app\nimport std.ast.*\nimport dep.value\npublic macro Id(input: Tokens): Tokens { let _ = value(); input }\n"; "macro")]
+fn cangjie_imported_archive_invalidates_cache(product: &str, artifact: &str, source: &str) {
+    let Ok(compiler) = which("cjc") else {
+        eprintln!("cjc SDK unavailable; skipping Cangjie system test");
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path();
+    for path in ["dep", "deps", "pkg", "replacement"] {
+        fs::create_dir(cwd.join(path)).unwrap();
+    }
+    let build_dep = |value, output| {
+        write_source(
+            &cwd.join("dep"),
+            "dep.cj",
+            &format!("package dep\npublic func value(): Int64 {{ {value} }}\n"),
+        );
+        Command::new(&compiler)
+            .current_dir(cwd)
+            .args([
+                "-p",
+                "dep",
+                "--output-type=staticlib",
+                "--output-dir",
+                output,
+            ])
+            .assert()
+            .success();
+    };
+    build_dep(41, "deps");
+    build_dep(42, "replacement");
+    write_source(&cwd.join("pkg"), "app.cj", source);
+    let compile = || {
+        sccache_command()
+            .current_dir(cwd)
+            .env("SCCACHE_DIR", cwd.join("cache"))
+            .arg(&compiler)
+            .args(["-p", "pkg", product, "--import-path=deps"])
+            .assert()
+            .success();
+    };
+    let cjo = cwd.join("deps/dep.cjo");
+    let interface = fs::read(&cjo).unwrap();
+    let archive = cwd.join("deps/libdep.a");
+    let replacement = fs::read(cwd.join("replacement/libdep.a")).unwrap();
+    assert_ne!(fs::read(&archive).unwrap(), replacement);
+
+    compile();
+    fs::remove_file(cwd.join(artifact)).unwrap();
+    compile();
+    assert!(cwd.join(artifact).is_file());
+    get_stats(|info| {
+        assert_eq!(info.stats.cache_hits.all(), 1);
+        assert_eq!(info.stats.cache_misses.all(), 1);
+    });
+
+    fs::write(archive, replacement).unwrap();
+    assert_eq!(fs::read(cjo).unwrap(), interface);
+    compile();
+    get_stats(|info| {
+        assert_eq!(info.stats.compile_requests, 3);
+        assert_eq!(info.stats.cache_hits.all(), 1);
+        assert_eq!(info.stats.cache_misses.all(), 2);
+    });
+    assert!(stop_local_daemon());
+}
+
+#[cfg(unix)]
+#[test]
+fn cangjie_symlinked_package_source_invalidates_cache() {
+    let Ok(compiler) = which("cjc") else {
+        eprintln!("cjc SDK unavailable; skipping Cangjie system test");
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path();
+    fs::create_dir(cwd.join("pkg")).unwrap();
+    write_source(&cwd.join("pkg"), "app.cj", "package app\n");
+    let source = cwd.join("source.cj");
+    fs::write(&source, "package app\npublic func answer(): Int64 { 41 }\n").unwrap();
+    unix_fs::symlink("../source.cj", cwd.join("pkg/linked.cj")).unwrap();
+    let command = || {
+        let mut command = sccache_command();
+        command
+            .current_dir(cwd)
+            .env("SCCACHE_DIR", cwd.join("cache"))
+            .arg(&compiler)
+            .args(["-p", "pkg", "--output-type=staticlib"]);
+        command
+    };
+
+    command().assert().success();
+    fs::remove_file(cwd.join("libapp.a")).unwrap();
+    command().assert().success();
+    fs::write(&source, "package app\npublic func answer(): Int64 { 42 }\n").unwrap();
+    command().assert().success();
+    fs::remove_file(source).unwrap();
+    command().output().unwrap();
+    get_stats(|info| {
+        assert_eq!(info.stats.compile_requests, 4);
+        assert_eq!(info.stats.cache_hits.all(), 1);
+        assert_eq!(info.stats.cache_misses.all(), 2);
+        assert_eq!(
+            info.stats
+                .not_cached
+                .get("Cangjie unresolved inputs or outputs"),
+            Some(&1)
+        );
+    });
+    assert!(stop_local_daemon());
+}

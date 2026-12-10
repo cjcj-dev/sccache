@@ -206,6 +206,40 @@ impl CacheRead {
         })
         .await?
     }
+
+    pub async fn extract_staged_objects(
+        mut self,
+        objects: Vec<FileObjectSource>,
+        pool: &tokio::runtime::Handle,
+    ) -> Result<()> {
+        pool.spawn_blocking(move || {
+            // Decode and validate the entire entry before publishing any of its files.
+            let mut pending = Vec::with_capacity(objects.len());
+            for FileObjectSource {
+                key,
+                path,
+                optional,
+            } in objects
+            {
+                if optional && self.zip.index_for_name(&key).is_none() {
+                    continue;
+                }
+                let dir = path
+                    .parent()
+                    .context("output file without a parent directory")?;
+                let mut temp = NamedTempFile::new_in(dir)?;
+                if let Some(mode) = self.get_object(&key, &mut temp)? {
+                    set_file_mode(temp.path(), mode)?;
+                }
+                pending.push((temp, path));
+            }
+            for (temp, path) in pending {
+                temp.persist(path)?;
+            }
+            Ok(())
+        })
+        .await?
+    }
 }
 
 #[cfg(unix)]

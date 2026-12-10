@@ -663,6 +663,7 @@ where
     T: CommandCreatorSync,
 {
     let mut cmd = creator.new_command_sync(exe);
+    let cmdline = crate::compiler::expand_local_response_files(exe, cmdline, cwd);
     cmd.args(&cmdline).current_dir(cwd);
     // `spawn` strips the jobserver from the environment, so without this
     // a compile we run ourselves (bins, tests, proc-macros, links) gets none

@@ -1,0 +1,129 @@
+name: Release cjcj sccache
+
+on:
+  push:
+    tags: ['v*-cjcj.*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing v*-cjcj.* tag to release
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-cjcj-${{ inputs.tag || github.ref_name }}
+
+jobs:
+  build:
+    name: Build ${{ matrix.platform }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux-x64
+            runner: ubuntu-24.04
+            target: x86_64-unknown-linux-musl
+            container: '{"image": "messense/rust-musl-cross:x86_64-musl"}'
+          - platform: linux-aarch64
+            runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+            container: '{"image": "messense/rust-musl-cross:aarch64-musl"}'
+          - platform: darwin-arm64
+            runner: macos-15
+            target: aarch64-apple-darwin
+          - platform: darwin-x64
+            runner: macos-15-intel
+            target: x86_64-apple-darwin
+          - platform: windows-x64
+            runner: windows-2025
+            target: x86_64-pc-windows-msvc
+            rustflags: -Ctarget-feature=+crt-static
+    runs-on: ${{ matrix.runner }}
+    container: ${{ fromJSON(matrix.container || '{"image":null}') }}
+    defaults:
+      run:
+        shell: bash
+    env:
+      RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+      RUST_TARGET: ${{ matrix.target }}
+      CARGO_TARGET_DIR: target
+    steps:
+      - name: Validate tag
+        run: |
+          if [[ "$RELEASE_TAG" != v*-cjcj.* || "$RELEASE_TAG" == */* ]] ||
+             ! git check-ref-format "refs/tags/$RELEASE_TAG"; then
+            echo "::error::Expected a v*-cjcj.* release tag"
+            exit 1
+          fi
+
+      - uses: actions/checkout@v5
+        with:
+          ref: refs/tags/${{ env.RELEASE_TAG }}
+          persist-credentials: false
+
+      - name: Install Rust target
+        if: ${{ !matrix.container }}
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup override set stable
+          rustup target add "$RUST_TARGET"
+
+      - name: Build sccache
+        env:
+          RUSTFLAGS: ${{ matrix.rustflags }}
+          MACOSX_DEPLOYMENT_TARGET: '11.0'
+        run: cargo build --locked --release --bin sccache --target "$RUST_TARGET"
+
+      - name: Package sccache
+        run: |
+          binary=sccache
+          if [[ "$RUNNER_OS" == Windows ]]; then binary=sccache.exe; fi
+          package="sccache-$RELEASE_TAG-$RUST_TARGET"
+          mkdir -p "package/$package" assets
+          cp "$CARGO_TARGET_DIR/$RUST_TARGET/release/$binary" "package/$package/"
+          cp README.md LICENSE "package/$package/"
+          chmod +x "package/$package/$binary"
+          "package/$package/$binary" --version
+          tar -C package -czf "assets/$package.tar.gz" "$package"
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            python -m zipfile -c "assets/$package.zip" "package/$package"
+          fi
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: sccache-${{ matrix.platform }}
+          path: assets/
+          if-no-files-found: error
+
+  release:
+    name: Publish archives
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: sccache-*
+          merge-multiple: true
+          path: assets
+
+      - name: Create checksums and publish
+        working-directory: assets
+        shell: bash
+        run: |
+          sha256sum -- sccache-*.tar.gz sccache-*.zip > SHA256SUMS
+          while read -r hash archive; do
+            printf '%s\n' "$hash" > "$archive.sha256"
+          done < SHA256SUMS
+          if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --clobber ./*
+          else
+            gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --title "$RELEASE_TAG" --notes '' ./*
+          fi

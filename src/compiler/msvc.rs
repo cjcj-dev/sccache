@@ -646,7 +646,7 @@ fn cl_env_args(
         return Err(error_message);
     };
     let value = value.to_owned();
-    Ok(SplitMsvcResponseFileArgs::from(&value)
+    Ok(SplitMsvcResponseFileArgs::new(&value)
         .map(OsString::from)
         .collect())
 }
@@ -1514,7 +1514,7 @@ impl Iterator for ExpandIncludeFile<'_> {
 
             // Parse the response file contents, taking into account quote-wrapped strings and new-line separators.
             // Special implementation to account for MSVC response file format.
-            let resp_file_args = SplitMsvcResponseFileArgs::from(&content).collect::<Vec<_>>();
+            let resp_file_args = SplitMsvcResponseFileArgs::new(&content).collect::<Vec<_>>();
             // Pump arguments back to the stack, in reverse order so we can `Vec::pop` and visit in original front-to-back order.
             let rev_args = resp_file_args.iter().rev().map(|s| s.into());
             self.stack.extend(rev_args);
@@ -1582,24 +1582,17 @@ where
 ///  - https://msdn.microsoft.com/en-us/library/windows/desktop/bb776391(v=vs.85).aspx
 ///  - https://msdn.microsoft.com/en-us/library/windows/desktop/17w5ykft(v=vs.85).aspx
 #[derive(Clone, Debug)]
-struct SplitMsvcResponseFileArgs<'a> {
+pub(super) struct SplitMsvcResponseFileArgs<'a> {
     /// String slice of the file content that is being parsed.
     /// Slice is mutated as this iterator is executed.
     file_content: &'a str,
 }
 
-impl<'a, T> From<&'a T> for SplitMsvcResponseFileArgs<'a>
-where
-    T: AsRef<str> + 'static,
-{
-    fn from(file_content: &'a T) -> Self {
-        Self {
-            file_content: file_content.as_ref(),
-        }
+impl<'a> SplitMsvcResponseFileArgs<'a> {
+    pub(super) fn new(file_content: &'a str) -> Self {
+        Self { file_content }
     }
-}
 
-impl SplitMsvcResponseFileArgs<'_> {
     /// Appends backslashes to `target` by decrementing `count`.
     /// If `step` is >1, then `count` is decremented by `step`, resulting in 1 backslash appended for every `step`.
     fn append_backslashes_to(target: &mut String, count: &mut usize, step: usize) {
