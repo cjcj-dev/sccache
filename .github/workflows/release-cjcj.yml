@@ -32,8 +32,9 @@ jobs:
             target: aarch64-unknown-linux-musl
             container: '{"image": "messense/rust-musl-cross:aarch64-musl"}'
           - platform: darwin-arm64
-            runner: macos-15
+            runner: macos-15-intel
             target: aarch64-apple-darwin
+            cross: true
           - platform: darwin-x64
             runner: macos-15-intel
             target: x86_64-apple-darwin
@@ -49,6 +50,7 @@ jobs:
     env:
       RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
       RUST_TARGET: ${{ matrix.target }}
+      CROSS_BUILD: ${{ matrix.cross || '' }}
       CARGO_TARGET_DIR: target
     steps:
       - name: Validate tag
@@ -86,7 +88,13 @@ jobs:
           cp "$CARGO_TARGET_DIR/$RUST_TARGET/release/$binary" "package/$package/"
           cp README.md LICENSE "package/$package/"
           chmod +x "package/$package/$binary"
-          "package/$package/$binary" --version
+          if [[ "$CROSS_BUILD" == true ]]; then
+            archs="$(lipo -archs "package/$package/$binary")"
+            test "$archs" = arm64
+            otool -L "package/$package/$binary"
+          else
+            "package/$package/$binary" --version
+          fi
           tar -C package -czf "assets/$package.tar.gz" "$package"
           if [[ "$RUNNER_OS" == Windows ]]; then
             python -m zipfile -c "assets/$package.zip" "package/$package"
