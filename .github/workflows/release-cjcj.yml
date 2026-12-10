@@ -75,9 +75,10 @@ jobs:
       - name: Install osxcross toolchain
         if: ${{ matrix.osxcross }}
         run: |
-          id="$(docker create crazymax/osxcross:latest-ubuntu)"
+          id="$(docker create crazymax/osxcross:latest-ubuntu /bin/true)"
           sudo docker cp "$id:/osxcross" /osxcross
           docker rm "$id"
+          ls /osxcross/bin | head -n 30
           if ! command -v clang >/dev/null 2>&1; then
             sudo apt-get update
             sudo apt-get install -y --no-install-recommends clang
