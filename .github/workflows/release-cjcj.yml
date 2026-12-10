@@ -78,17 +78,21 @@ jobs:
           id="$(docker create crazymax/osxcross:latest-ubuntu /bin/true)"
           sudo docker cp "$id:/osxcross" /osxcross
           docker rm "$id"
-          ls /osxcross/bin | head -n 30
           if ! command -v clang >/dev/null 2>&1; then
             sudo apt-get update
             sudo apt-get install -y --no-install-recommends clang
           fi
-          arm64_cc="$(basename "$(ls /osxcross/bin/aarch64-apple-darwin*-clang | head -n 1)")"
-          arm64_cxx="$(basename "$(ls /osxcross/bin/aarch64-apple-darwin*-clang++ | head -n 1)")"
-          arm64_ar="$(basename "$(ls /osxcross/bin/aarch64-apple-darwin*-ar | head -n 1)")"
-          x64_cc="$(basename "$(ls /osxcross/bin/x86_64-apple-darwin*-clang | head -n 1)")"
-          x64_cxx="$(basename "$(ls /osxcross/bin/x86_64-apple-darwin*-clang++ | head -n 1)")"
-          x64_ar="$(basename "$(ls /osxcross/bin/x86_64-apple-darwin*-ar | head -n 1)")"
+          pick() {
+            local matches=($1)
+            test -e "${matches[0]}"
+            basename "${matches[0]}"
+          }
+          arm64_cc="$(pick '/osxcross/bin/aarch64-apple-darwin*-clang')"
+          arm64_cxx="$(pick '/osxcross/bin/aarch64-apple-darwin*-clang++')"
+          arm64_ar="$(pick '/osxcross/bin/aarch64-apple-darwin*-ar')"
+          x64_cc="$(pick '/osxcross/bin/x86_64-apple-darwin*-clang')"
+          x64_cxx="$(pick '/osxcross/bin/x86_64-apple-darwin*-clang++')"
+          x64_ar="$(pick '/osxcross/bin/x86_64-apple-darwin*-ar')"
           echo "/osxcross/bin" >> "$GITHUB_PATH"
           {
             echo "LD_LIBRARY_PATH=/osxcross/lib:${LD_LIBRARY_PATH:-}"
@@ -130,8 +134,8 @@ jobs:
               else
                 [[ "$desc" == *"Mach-O 64-bit"*x86_64* ]]
               fi
-              otool_bin="$(ls /osxcross/bin/*-otool | head -n 1)"
-              "$otool_bin" -L "package/$package/$binary"
+              otools=(/osxcross/bin/*-otool)
+              "${otools[0]}" -L "package/$package/$binary"
             else
               "package/$package/$binary" --version
             fi
