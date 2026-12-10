@@ -32,7 +32,7 @@ jobs:
             targets: aarch64-unknown-linux-musl
             container: '{"image": "messense/rust-musl-cross:aarch64-musl"}'
           - platform: darwin
-            runner: macos-14
+            runner: macos-15
             targets: aarch64-apple-darwin x86_64-apple-darwin
           - platform: windows-x64
             runner: windows-2025
