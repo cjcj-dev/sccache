@@ -75,12 +75,25 @@ jobs:
       - name: Install osxcross toolchain
         if: ${{ matrix.osxcross }}
         run: |
-          id="$(docker create crazymax/osxcross:latest-ubuntu /bin/true)"
+          id="$(docker create crazymax/osxcross:26.5-r1-ubuntu /bin/true)"
           sudo docker cp "$id:/osxcross" /osxcross
           docker rm "$id"
           if ! command -v clang >/dev/null 2>&1; then
             sudo apt-get update
             sudo apt-get install -y --no-install-recommends clang
+          fi
+          ld_bin=(/osxcross/bin/arm64-apple-darwin*-ld)
+          if LD_LIBRARY_PATH="/osxcross/lib:${LD_LIBRARY_PATH:-}" ldd "${ld_bin[0]}" | grep -q "libxml2\.so\.16.*not found"; then
+            docker run --rm -v /osxcross/lib:/out ubuntu:26.04 bash -euo pipefail -c '
+              apt-get update
+              apt-get install -y --no-install-recommends libxml2-16 || apt-get install -y --no-install-recommends libxml2
+              cp -a /usr/lib/x86_64-linux-gnu/libxml2.so.16* /out/
+            '
+          fi
+          LD_LIBRARY_PATH="/osxcross/lib:${LD_LIBRARY_PATH:-}" ldd "${ld_bin[0]}"
+          if LD_LIBRARY_PATH="/osxcross/lib:${LD_LIBRARY_PATH:-}" ldd "${ld_bin[0]}" | grep -q "not found"; then
+            echo "::error::Missing shared library for osxcross ld64"
+            exit 1
           fi
           pick() {
             local matches=($1)
