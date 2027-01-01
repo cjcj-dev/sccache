@@ -3127,7 +3127,15 @@ fn cangjie_static_library_cache() {
     let compile = || {
         make_command()
             .arg(&compiler)
-            .args(["-p", "pkg", "--output-type=staticlib", "--import-path=deps"])
+            .args([
+                "-p",
+                "pkg",
+                "-lnot_linked",
+                "--link-options",
+                "unused.o unused.a",
+                "--output-type=staticlib",
+                "--import-path=deps",
+            ])
             .assert()
             .success();
     };
