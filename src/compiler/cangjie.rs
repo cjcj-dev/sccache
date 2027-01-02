@@ -2077,17 +2077,45 @@ fn candidate_cjos_with_host(
         }
         bail!("unresolved Cangjie dependency {}", dependency.package);
     }
+    // Real `cjc --scan-dependency` expands std macro transitive deps into the root
+    // `std-dependencies` list in sorted order (so `std.ast` appears before `std.deriving`).
+    // Compute the std subgraph reachable from std macro keys so only those fall back to host.
+    let mut macro_reachable_std = BTreeSet::new();
+    if allow_std_macro_host_fallback && !allow_host_fallback && host_module_dir.is_some() {
+        let mut std_graph: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for (name, imports) in package.std_dependencies.iter().flatten() {
+            let key = canonical_package_name(name)?.into_owned();
+            let entry = std_graph.entry(key).or_default();
+            for import in imports {
+                entry.push(canonical_package_name(import)?.into_owned());
+            }
+        }
+        let mut queue: Vec<String> = std_graph
+            .keys()
+            .filter(|name| is_std_macro_package(name))
+            .cloned()
+            .collect();
+        while let Some(node) = queue.pop() {
+            if !macro_reachable_std.insert(node.clone()) {
+                continue;
+            }
+            if let Some(children) = std_graph.get(&node) {
+                queue.extend(children.iter().cloned());
+            }
+        }
+    }
     for (name, imports) in package.std_dependencies.iter().flatten() {
         for name in std::iter::once(name).chain(imports) {
             let key = canonical_package_name(name)?;
             if key == local || dependencies.contains_key(key.as_ref()) {
                 continue;
             }
+            let allow_fallback = allow_host_fallback || macro_reachable_std.contains(key.as_ref());
             let resolved = resolve_cjo_with_host_fallback(
                 &key,
                 directories,
                 host_module_dir,
-                allow_host_fallback,
+                allow_fallback,
                 allow_std_macro_host_fallback,
             )?
             .with_context(|| format!("unresolved Cangjie standard dependency {name}"))?;
@@ -5724,8 +5752,9 @@ mod test {
             r#"{"package":"user.helper","isMacro":false,"dependencies":[],"std-dependencies":[{"std.ast":[]}],"product":true}"#,
         );
 
-        // 1. std.deriving -> std.deriving.impl -> std.ast resolves transitively from host modules.
-        let deriving_root = r#"{"package":"build.leaf","isMacro":false,"dependencies":[],"std-dependencies":[{"std.deriving":[]}],"product":true}"#;
+        // 1. Real cjc --scan-dependency expands std macro transitive deps into sorted root
+        // std-dependencies (so std.ast appears before std.deriving).
+        let deriving_root = r#"{"package":"build.leaf","isMacro":false,"dependencies":[],"std-dependencies":[{"std.ast":["std.core"]},{"std.core":[]},{"std.deriving":["std.ast","std.deriving.impl"]},{"std.deriving.impl":["std.ast","std.core"]}],"product":true}"#;
         let prepared = prepare_with_scan(&compiler, cwd, &options, &[], deriving_root)
             .await
             .unwrap();
@@ -5759,10 +5788,16 @@ mod test {
             );
         }
 
-        // 3. Direct non-macro import of host-only std.ast must NOT fall back to host modules.
-        let direct_ast_root = r#"{"package":"build.leaf","isMacro":false,"dependencies":[],"std-dependencies":[{"std.ast":[]}],"product":true}"#;
+        // 3. Host-only std packages not reachable from a std macro must NOT fall back to host modules.
+        let direct_ast_root = r#"{"package":"build.leaf","isMacro":false,"dependencies":[],"std-dependencies":[{"std.ast":["std.core"]},{"std.core":[]}],"product":true}"#;
         assert!(
             prepare_with_scan(&compiler, cwd, &options, &[], direct_ast_root)
+                .await
+                .is_err()
+        );
+        let unreachable_process_root = r#"{"package":"build.leaf","isMacro":false,"dependencies":[],"std-dependencies":[{"std.ast":["std.core"]},{"std.core":[]},{"std.deriving":["std.ast","std.deriving.impl"]},{"std.deriving.impl":["std.ast","std.core"]},{"std.process":["std.core"]}],"product":true}"#;
+        assert!(
+            prepare_with_scan(&compiler, cwd, &options, &[], unreachable_process_root)
                 .await
                 .is_err()
         );
