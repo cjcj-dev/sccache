@@ -24,18 +24,25 @@ and shell-style quoting on Unix. sccache expands them before invoking the
 compiler and includes their contents in the cache key.
 
 The key covers the driver, frontend, runtime, resolved transitive `.cjo`
-interfaces and `cfg.toml` in `--cfg` and default search directories.
+interfaces, `--pgo-instr-use`/`--pgo-use` `.profdata` profile bytes and
+`cfg.toml` in `--cfg` and default search directories. `--pgo-instr-gen`,
+`--pgo-gen` and `--fprofile-generate` run the compiler directly.
 Shared and macro builds also track the native libraries associated
 with imported packages. Native macro dependencies are tracked on Linux. Macro
 expansion must derive its output from the tracked files and compilation environment.
 
 For static libraries, objects, CHIR and bitcode, sccache keys `-l`/`--library`,
-`--link-option` and `--link-options` forwarded by cjpm. These products do not
-link the named libraries. Positional versioned libraries such as `libfoo.so.1`
-are validated and hashed as files for these products only.
-Shared and macro builds with external linker flags, final
-executable links, compiler queries, `--incremental-compile` and invocations with
-unrecognized or unresolved inputs run the compiler directly.
+`--link-option` and `--link-options` forwarded by cjpm, caches cross-target
+builds (Linux, Darwin, iOS, Windows/MinGW, Android, OHOS and WebAssembly)
+against `modules/<target>`, and tracks toolchain binaries resolved from
+`-B`/`--toolchain`. These products do not link the named libraries. Positional
+versioned libraries such as `libfoo.so.1` are validated and hashed as files for
+these products only. Empty standalone arguments (such as empty CMake generator
+expansions) are ignored to match `cjc`.
+Cross-compiled shared, macro and executable links, native shared and macro
+builds with external linker or `-B`/`--toolchain` flags, compiler queries,
+`--incremental-compile` and invocations with unrecognized or unresolved inputs
+run the compiler directly.
 Shared builds on macOS require an explicit `SDKROOT`. Debug and LTO
 shared builds on macOS run directly because they can publish additional files.
 Advanced statistics report the compiler as `cangjie`.

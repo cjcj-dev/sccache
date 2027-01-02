@@ -36,6 +36,27 @@ use tempfile::TempDir;
 
 type Environment = [(OsString, OsString)];
 
+#[derive(Debug)]
+struct CannotCacheError {
+    reason: &'static str,
+    detail: String,
+}
+
+impl std::fmt::Display for CannotCacheError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.detail)
+    }
+}
+
+impl std::error::Error for CannotCacheError {}
+
+fn cannot_cache(reason: &'static str, detail: impl Into<String>) -> anyhow::Error {
+    anyhow::Error::new(CannotCacheError {
+        reason,
+        detail: detail.into(),
+    })
+}
+
 #[derive(Clone, Debug)]
 pub(super) struct Cangjie {
     executable: PathBuf,
@@ -91,6 +112,8 @@ struct Arguments {
     package: Option<PathBuf>,
     sources: Vec<PathBuf>,
     extra_inputs: Vec<PathBuf>,
+    pgo_profile: Option<PathBuf>,
+    toolchain_dirs: Vec<PathBuf>,
     cfg_dirs: Vec<PathBuf>,
     macro_libs: Vec<PathBuf>,
     imports: Vec<PathBuf>,
@@ -101,6 +124,7 @@ struct Arguments {
     product: Product,
     lto: bool,
     native_lto: bool,
+    freestanding: bool,
     debug: bool,
     trimpath: Option<PathBuf>,
     test: bool,
@@ -130,6 +154,7 @@ struct Prepared {
     key: String,
     outputs: Vec<FileObjectSource>,
     previous_outputs: Vec<Option<FileStamp>>,
+    forbidden_sidecars: Vec<PathBuf>,
     inputs: BTreeMap<PathBuf, FileStamp>,
     missing_inputs: BTreeSet<PathBuf>,
     sources: Vec<PathBuf>,
@@ -158,6 +183,7 @@ struct CangjieCompilation {
     env: Vec<(OsString, OsString)>,
     outputs: Vec<FileObjectSource>,
     previous_outputs: Vec<Option<FileStamp>>,
+    forbidden_sidecars: Vec<PathBuf>,
     inputs: BTreeMap<PathBuf, FileStamp>,
     missing_inputs: BTreeSet<PathBuf>,
     sources: Vec<PathBuf>,
@@ -239,6 +265,7 @@ impl Cangjie {
         sdk: &Sdk,
         paths: &[PathBuf],
         loader_paths: &[PathBuf],
+        toolchain_dirs: &[PathBuf],
     ) -> Result<String> {
         let mut files = BTreeSet::from([self.executable.clone()]);
         let frontend = if cfg!(windows) {
@@ -284,6 +311,7 @@ impl Cangjie {
             "llvm-objcopy",
             "ld.lld",
             "ld64.lld",
+            "wasm-ld",
         ] {
             add_file(
                 &mut files,
@@ -292,9 +320,43 @@ impl Cangjie {
             )?;
         }
         collect_files(&llvm.join("lib"), &mut files, native_library_name)?;
-        for name in ["ar", "ld", "libtool", "strip"] {
+        let mut path_tools = vec![
+            Cow::Borrowed("ar"),
+            Cow::Borrowed("llvm-ar"),
+            Cow::Borrowed("ld"),
+            Cow::Borrowed("libtool"),
+            Cow::Borrowed("strip"),
+        ];
+        let mut toolchain_names = vec![
+            Cow::Borrowed("ar"),
+            Cow::Borrowed("llvm-ar"),
+            Cow::Borrowed("ld"),
+            Cow::Borrowed("ld.lld"),
+            Cow::Borrowed("ld64.lld"),
+            Cow::Borrowed("wasm-ld"),
+            Cow::Borrowed("libtool"),
+            Cow::Borrowed("strip"),
+        ];
+        if sdk.is_cross() && !sdk.target.effective_triple.is_empty() {
+            for suffix in ["ar", "ld"] {
+                let prefixed = format!("{}-{suffix}", sdk.target.effective_triple);
+                path_tools.push(Cow::Owned(prefixed.clone()));
+                toolchain_names.push(Cow::Owned(prefixed));
+            }
+        }
+        for name in &path_tools {
             if let Some(path) = find_program(paths, name) {
                 files.insert(path);
+            }
+        }
+        // Hash -B/--toolchain overrides separately from PATH because the driver
+        // checks -B before bundled LLVM tools (e.g. MachO selects -B/ar over llvm-ar).
+        let mut toolchain_tools = Vec::new();
+        if !toolchain_dirs.is_empty() {
+            for name in &toolchain_names {
+                if let Some(path) = find_program(toolchain_dirs, name) {
+                    toolchain_tools.push((name.as_ref().to_owned(), path));
+                }
             }
         }
 
@@ -303,6 +365,10 @@ impl Cangjie {
             .hash(&mut HashToDigest { digest: &mut key });
         for path in files {
             (path.file_name(), self.tool_digest(&path)?)
+                .hash(&mut HashToDigest { digest: &mut key });
+        }
+        for (name, path) in toolchain_tools {
+            ("toolchain", name, self.tool_digest(&path)?)
                 .hash(&mut HashToDigest { digest: &mut key });
         }
         Ok(key.finish())
@@ -493,6 +559,8 @@ fn parse_arguments(arguments: &[OsString], cwd: &Path) -> anyhow::Result<Argumen
         package: None,
         sources: Vec::new(),
         extra_inputs: Vec::new(),
+        pgo_profile: None,
+        toolchain_dirs: Vec::new(),
         cfg_dirs: Vec::new(),
         macro_libs: Vec::new(),
         imports: Vec::new(),
@@ -503,6 +571,7 @@ fn parse_arguments(arguments: &[OsString], cwd: &Path) -> anyhow::Result<Argumen
         product: Product::Static,
         lto: false,
         native_lto: false,
+        freestanding: false,
         debug: false,
         trimpath: None,
         test: false,
@@ -514,12 +583,16 @@ fn parse_arguments(arguments: &[OsString], cwd: &Path) -> anyhow::Result<Argumen
     let mut args = command.iter();
     while let Some(arg) = args.next() {
         let arg = arg.to_str().ok_or("Cangjie non-UTF-8 argument")?;
+        // cjc ignores empty standalone argv entries (e.g. from CMake generator expressions).
+        if arg.is_empty() {
+            continue;
+        }
         let (option, inline_value) = arg
             .split_once('=')
             .map_or((arg, None), |(k, v)| (k, Some(v)));
         let (option, inline_value) =
             if inline_value.is_none() && option.starts_with('-') && !option.starts_with("--") {
-                ["-L", "-l", "-o", "-j"]
+                ["-L", "-l", "-o", "-j", "-B"]
                     .into_iter()
                     .find_map(|prefix| {
                         option
@@ -561,6 +634,25 @@ fn parse_arguments(arguments: &[OsString], cwd: &Path) -> anyhow::Result<Argumen
             | "--verbose"
             | "-V"
             | "--debug-macro" => return Err("Cangjie compiler side effects"),
+            "--pgo-instr-gen" | "--pgo-gen" | "--fprofile-generate" => {
+                return Err("Cangjie PGO instrumentation");
+            }
+            "--pgo-instr-use" | "--pgo-use" => {
+                let value = value()?;
+                let path = PathBuf::from(value);
+                if path.extension() != Some(OsStr::new("profdata")) {
+                    return Err("Cangjie unsupported PGO profile");
+                }
+                if parsed.pgo_profile.replace(path).is_some() {
+                    return Err("Cangjie repeated PGO profile");
+                }
+                parsed.key_args.push("--pgo-instr-use".into());
+            }
+            "-B" | "--toolchain" => {
+                let value = value()?;
+                parsed.toolchain_dirs.push(PathBuf::from(value));
+                parsed.key_args.push("-B".into());
+            }
             "--output-type" => {
                 let kind = match value()? {
                     "staticlib" => Product::Static,
@@ -727,6 +819,14 @@ fn parse_arguments(arguments: &[OsString], cwd: &Path) -> anyhow::Result<Argumen
             | "--disable-reflection"
             | "--discard-eh-frame"
             | "--parallel-macro-expansion"
+            | "--wasm-threads"
+            | "--wasm-async"
+            | "--wasm-tail-call"
+            | "--wasm-relaxed-simd"
+            | "--wasm-jspi"
+            | "--wasm-stack-switching"
+            | "--wasm-wide-arithmetic"
+            | "--wasm-fp16"
             | "-O"
             | "-O0"
             | "-O1"
@@ -738,6 +838,7 @@ fn parse_arguments(arguments: &[OsString], cwd: &Path) -> anyhow::Result<Argumen
             {
                 match option {
                     "-g" => parsed.debug = true,
+                    "--freestanding" => parsed.freestanding = true,
                     "--test" => parsed.test = true,
                     "--test-only" => parsed.test_only = true,
                     _ => {}
@@ -753,6 +854,7 @@ fn parse_arguments(arguments: &[OsString], cwd: &Path) -> anyhow::Result<Argumen
                         | "--enable-eh"
                         | "--enable-local-mode"
                         | "--export-for-test"
+                        | "--wasm-stack-switching"
                 ) {
                     parsed.scan_args.push(option.into());
                 }
@@ -995,6 +1097,18 @@ impl Arguments {
                 });
             }
         }
+        if target.os == "js" && self.product == Product::Static && !self.lto {
+            let mut exports_name = outputs[0].path.as_os_str().to_os_string();
+            exports_name.push(".wasm-js-exports");
+            let exports_path = PathBuf::from(exports_name);
+            if outputs[0].path != exports_path && interface != exports_path {
+                outputs.push(FileObjectSource {
+                    key: "wasm-js-exports".into(),
+                    path: exports_path,
+                    optional: true,
+                });
+            }
+        }
         // Publish the interface last so consumers that discover the package by
         // its .cjo also see the accompanying product.
         outputs.push(FileObjectSource {
@@ -1016,6 +1130,21 @@ impl Arguments {
         Ok(outputs)
     }
 
+    fn forbidden_sidecars(&self, outputs: &[FileObjectSource], target: &Target) -> Vec<PathBuf> {
+        // wasm32-js archives with relative JS provider assets emit a directory sidecar
+        // (`<stem>.providers/`). Refuse to cache compilations that publish one.
+        if target.os == "js"
+            && self.product == Product::Static
+            && !self.lto
+            && let Some(product) = outputs.first()
+            && let Some(file_name) = product.path.file_name().and_then(OsStr::to_str)
+        {
+            let stem = file_name.strip_suffix(".wasm").unwrap_or(file_name);
+            return vec![product.path.with_file_name(format!("{stem}.providers"))];
+        }
+        Vec::new()
+    }
+
     fn key_path<'a>(&'a self, path: &'a Path, cwd: &'a Path) -> PathBuf {
         if self.debug {
             if let Some(trimpath) = &self.trimpath
@@ -1030,41 +1159,267 @@ impl Arguments {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct Target {
     os: &'static str,
     arch: &'static str,
     tuple: String,
+    effective_triple: String,
+}
+
+fn is_valid_ios_version(version: &str) -> bool {
+    if version.is_empty() {
+        return true;
+    }
+    let mut saw_dot = false;
+    let mut saw_digit_in_segment = false;
+    for byte in version.bytes() {
+        if byte.is_ascii_digit() {
+            saw_digit_in_segment = true;
+        } else if byte == b'.' && !saw_dot && saw_digit_in_segment {
+            saw_dot = true;
+            saw_digit_in_segment = false;
+        } else {
+            return false;
+        }
+    }
+    saw_digit_in_segment
+}
+
+fn parse_android_api(env: &str) -> Option<&str> {
+    if env == "android" {
+        return Some("23");
+    }
+    let api = env.strip_prefix("android")?;
+    if api.is_empty() || !api.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let level: u32 = api.parse().ok()?;
+    (23..=10000).contains(&level).then_some(api)
 }
 
 impl Target {
+    #[cfg(test)]
     fn new(triple: &str, home: &Path) -> Result<Self> {
-        let arch = match triple.split('-').next() {
-            Some("x86_64") => "x86_64",
-            Some("aarch64" | "arm64") => "aarch64",
-            _ => bail!("unsupported Cangjie target architecture {triple}"),
-        };
-        let (os, prefixes): (_, &[_]) = if triple.contains("linux") && triple.ends_with("gnu") {
-            ("linux", &["linux"])
-        } else if triple.contains("apple-darwin") {
-            ("darwin", &["darwin", "macos"])
-        } else if triple.contains("windows") || triple.contains("mingw") {
-            ("windows", &["windows"])
+        Self::resolve(triple, home, true)
+    }
+
+    fn resolve(triple: &str, home: &Path, require_modules: bool) -> Result<Self> {
+        let parts: Vec<&str> = triple.split('-').collect();
+        let (os, arch, candidates, effective_triple) = if parts.first() == Some(&"wasm32") {
+            let vendor_ok = parts.len() == 2 || (parts.len() == 3 && parts[1] == "unknown");
+            let sys = *parts.last().unwrap();
+            if !vendor_ok {
+                return Err(cannot_cache(
+                    "Cangjie unsupported target",
+                    format!("unsupported Cangjie target {triple}"),
+                ));
+            }
+            match sys {
+                "wasi" | "wasip1" => (
+                    "wasi",
+                    "wasm32",
+                    vec!["wasm32_wasi_cjnative".to_owned()],
+                    "wasm32-unknown-wasi".to_owned(),
+                ),
+                "wasip2" => (
+                    "wasip2",
+                    "wasm32",
+                    vec!["wasm32_wasip2_cjnative".to_owned()],
+                    "wasm32-unknown-wasip2".to_owned(),
+                ),
+                "wasip3" => (
+                    "wasip3",
+                    "wasm32",
+                    vec!["wasm32_wasip3_cjnative".to_owned()],
+                    "wasm32-unknown-wasip2".to_owned(),
+                ),
+                "js" => (
+                    "js",
+                    "wasm32",
+                    vec!["wasm32_js_cjnative".to_owned()],
+                    "wasm32-unknown-unknown".to_owned(),
+                ),
+                _ => {
+                    return Err(cannot_cache(
+                        "Cangjie unsupported target",
+                        format!("unsupported Cangjie target {triple}"),
+                    ));
+                }
+            }
         } else {
-            bail!("unsupported Cangjie target {triple}");
+            if parts.len() != 3 && parts.len() != 4 {
+                return Err(cannot_cache(
+                    "Cangjie unsupported target",
+                    format!("unsupported Cangjie target {triple}"),
+                ));
+            }
+            let arch = match parts[0] {
+                "x86_64" => "x86_64",
+                "aarch64" | "arm64" => "aarch64",
+                "arm" => "arm",
+                _ => {
+                    return Err(cannot_cache(
+                        "Cangjie unsupported target",
+                        format!("unsupported Cangjie target architecture {triple}"),
+                    ));
+                }
+            };
+            if parts[1] == "apple" {
+                if arch == "arm" {
+                    return Err(cannot_cache(
+                        "Cangjie unsupported target",
+                        format!("unsupported Cangjie target {triple}"),
+                    ));
+                }
+                if parts.len() == 3 && parts[2] == "darwin" {
+                    (
+                        "darwin",
+                        arch,
+                        vec![
+                            format!("darwin_{arch}_cjnative"),
+                            format!("macos_{arch}_cjnative"),
+                        ],
+                        format!("{arch}-apple-darwin"),
+                    )
+                } else if let Some(ver) = parts[2].strip_prefix("ios")
+                    && is_valid_ios_version(ver)
+                {
+                    let ver = if ver.is_empty() { "11" } else { ver };
+                    if parts.len() == 3 {
+                        (
+                            "ios",
+                            arch,
+                            vec![format!("ios_{arch}_cjnative")],
+                            format!("{arch}-apple-ios{ver}"),
+                        )
+                    } else if parts.len() == 4 && parts[3] == "simulator" {
+                        (
+                            "ios",
+                            arch,
+                            vec![format!("ios_simulator_{arch}_cjnative")],
+                            format!("{arch}-apple-ios{ver}-simulator"),
+                        )
+                    } else {
+                        return Err(cannot_cache(
+                            "Cangjie unsupported target",
+                            format!("unsupported Cangjie target {triple}"),
+                        ));
+                    }
+                } else {
+                    return Err(cannot_cache(
+                        "Cangjie unsupported target",
+                        format!("unsupported Cangjie target {triple}"),
+                    ));
+                }
+            } else {
+                let os_str = parts[parts.len() - 2];
+                let env_str = parts[parts.len() - 1];
+                match (os_str, env_str) {
+                    ("linux", "gnu") => (
+                        "linux",
+                        arch,
+                        vec![format!("linux_{arch}_cjnative")],
+                        format!("{arch}-linux-gnu"),
+                    ),
+                    ("linux", "ohos") => {
+                        let effective = match arch {
+                            "aarch64" => "aarch64-linux-gnu".to_owned(),
+                            "arm" => "armv7a-linux-gnu".to_owned(),
+                            _ => format!("{arch}-linux-ohos"),
+                        };
+                        (
+                            "linux",
+                            arch,
+                            vec![format!("linux_ohos_{arch}_cjnative")],
+                            effective,
+                        )
+                    }
+                    ("linux", env) if env.starts_with("android") => {
+                        let api = parse_android_api(env).ok_or_else(|| {
+                            cannot_cache(
+                                "Cangjie unsupported target",
+                                format!("unsupported Cangjie target {triple}"),
+                            )
+                        })?;
+                        let candidates = if arch == "arm" {
+                            vec![
+                                format!("linux_android{api}_arm_cjnative"),
+                                "linux_android_arm_cjnative".to_owned(),
+                            ]
+                        } else {
+                            vec![
+                                format!("linux_android_{arch}_cjnative"),
+                                format!("linux_android{api}_{arch}_cjnative"),
+                            ]
+                        };
+                        let effective = if arch == "arm" {
+                            format!("armv7a-linux-androideabi{api}")
+                        } else {
+                            format!("{arch}-linux-android{api}")
+                        };
+                        ("linux", arch, candidates, effective)
+                    }
+                    ("windows" | "w64", "gnu" | "mingw32") if arch != "arm" => {
+                        let effective = if arch == "x86_64" {
+                            "x86_64-w64-mingw32".to_owned()
+                        } else {
+                            format!("{arch}-windows-gnu")
+                        };
+                        (
+                            "windows",
+                            arch,
+                            vec![format!("windows_{arch}_cjnative")],
+                            effective,
+                        )
+                    }
+                    ("ios", "simulator") if arch != "arm" => {
+                        let effective = if arch == "aarch64" {
+                            "arm64-apple-ios17.5-simulator".to_owned()
+                        } else {
+                            format!("{arch}-ios-simulator")
+                        };
+                        (
+                            "ios",
+                            arch,
+                            vec![format!("ios_simulator_{arch}_cjnative")],
+                            effective,
+                        )
+                    }
+                    _ => {
+                        return Err(cannot_cache(
+                            "Cangjie unsupported target",
+                            format!("unsupported Cangjie target {triple}"),
+                        ));
+                    }
+                }
+            }
         };
-        let tuple = prefixes
+
+        let tuple = candidates
             .iter()
-            .map(|prefix| format!("{prefix}_{arch}_cjnative"))
             .find(|tuple| home.join("modules").join(tuple).is_dir())
-            .with_context(|| format!("Cangjie modules for {triple} are missing"))?;
-        Ok(Self { os, arch, tuple })
+            .cloned()
+            .or_else(|| (!require_modules).then(|| candidates[0].clone()))
+            .ok_or_else(|| {
+                cannot_cache(
+                    "Cangjie missing target modules",
+                    format!("Cangjie modules for {triple} are missing"),
+                )
+            })?;
+        Ok(Self {
+            os,
+            arch,
+            tuple,
+            effective_triple,
+        })
     }
 
     fn shared_extension(&self) -> &'static str {
         match self.os {
             "windows" => "dll",
-            "darwin" => "dylib",
+            "darwin" | "ios" => "dylib",
+            "wasi" | "wasip2" | "wasip3" | "js" => "a",
             _ => "so",
         }
     }
@@ -1109,10 +1464,37 @@ impl Sdk {
             .to_owned();
         let home = env_value(env, "CANGJIE_HOME")
             .map_or_else(|| compiler_root.clone(), |path| cwd.join(path));
-        let host = Target::new(&compiler.host, &home)?;
-        let target = Target::new(args.target.as_deref().unwrap_or(&compiler.host), &home)?;
-        if target.tuple != host.tuple {
-            bail!("Cangjie cross-compilation toolchain");
+        let host = Target::resolve(&compiler.host, &home, false)?;
+        let target = Target::resolve(
+            args.target.as_deref().unwrap_or(&compiler.host),
+            &home,
+            !args.freestanding,
+        )?;
+        let cross = target.tuple != host.tuple;
+        let linking = matches!(args.product, Product::Shared | Product::Macro);
+        if cross && linking {
+            return Err(cannot_cache(
+                "Cangjie cross-compilation linking",
+                format!(
+                    "Cangjie cross-compilation linking from {} to {} is not cacheable",
+                    host.tuple, target.tuple
+                ),
+            ));
+        }
+        if linking && !args.toolchain_dirs.is_empty() {
+            return Err(cannot_cache(
+                "Cangjie external toolchain options",
+                "Cangjie linking build with -B/--toolchain is not cacheable",
+            ));
+        }
+        if cross && args.lto && args.native_lto && matches!(target.os, "darwin" | "ios") {
+            return Err(cannot_cache(
+                "Cangjie cross-compilation native LTO",
+                format!(
+                    "Cangjie cross-compilation native LTO archive for {} is not cacheable",
+                    target.tuple
+                ),
+            ));
         }
         Ok(Self {
             compiler_root,
@@ -1120,6 +1502,14 @@ impl Sdk {
             host,
             target,
         })
+    }
+
+    fn is_cross(&self) -> bool {
+        self.target.tuple != self.host.tuple
+    }
+
+    fn host_module_dir(&self) -> PathBuf {
+        self.home.join("modules").join(&self.host.tuple)
     }
 
     fn module_dirs(&self) -> [PathBuf; 2] {
@@ -1201,14 +1591,25 @@ impl Sdk {
             }
             "darwin" => {
                 if args.debug || args.lto {
-                    bail!("Cangjie shared build can produce a dSYM or a linker cache");
+                    return Err(cannot_cache(
+                        "Cangjie Darwin shared build",
+                        "Cangjie shared build can produce a dSYM or a linker cache",
+                    ));
                 }
                 let root = env_value(env, "SDKROOT")
                     .filter(|path| Path::new(path).is_absolute())
-                    .context("Cangjie shared builds on Darwin require an explicit SDKROOT")?;
+                    .ok_or_else(|| {
+                        cannot_cache(
+                            "Cangjie Darwin shared build",
+                            "Cangjie shared builds on Darwin require an explicit SDKROOT",
+                        )
+                    })?;
                 let lib = Path::new(root).join("usr/lib");
                 if !lib.is_dir() {
-                    bail!("missing Darwin SDK libraries");
+                    return Err(cannot_cache(
+                        "Cangjie Darwin shared build",
+                        "missing Darwin SDK libraries",
+                    ));
                 }
                 collect_files(&lib, &mut files, |name| {
                     native_library_name(name) || name.ends_with(".tbd")
@@ -1597,7 +1998,39 @@ fn package_scan(output: &[u8]) -> Result<Package> {
     Ok(package)
 }
 
+fn is_std_macro_package(name: &str) -> bool {
+    matches!(
+        name,
+        "std.unittest.testmacro" | "std.unittest.mock.mockmacro" | "std.deriving"
+    )
+}
+
+fn resolve_cjo_with_host_fallback(
+    name: &str,
+    directories: &[PathBuf],
+    host_module_dir: Option<&Path>,
+) -> Result<Option<PathBuf>> {
+    if let Some(path) = resolve_cjo(name, directories)? {
+        return Ok(Some(path));
+    }
+    if let Some(host_dir) = host_module_dir
+        && is_std_macro_package(name)
+    {
+        return resolve_cjo(name, &[host_dir.to_owned()]);
+    }
+    Ok(None)
+}
+
+#[cfg(test)]
 fn candidate_cjos(package: &Package, directories: &[PathBuf]) -> Result<BTreeMap<String, PathBuf>> {
+    candidate_cjos_with_host(package, directories, None)
+}
+
+fn candidate_cjos_with_host(
+    package: &Package,
+    directories: &[PathBuf],
+    host_module_dir: Option<&Path>,
+) -> Result<BTreeMap<String, PathBuf>> {
     let local = canonical_package_name(&package.package)?;
     let mut dependencies = BTreeMap::new();
     'dependencies: for dependency in &package.dependencies {
@@ -1606,7 +2039,8 @@ fn candidate_cjos(package: &Package, directories: &[PathBuf]) -> Result<BTreeMap
             if name == local || dependencies.contains_key(name.as_ref()) {
                 continue 'dependencies;
             }
-            if let Some(path) = resolve_cjo(&name, directories)? {
+            if let Some(path) = resolve_cjo_with_host_fallback(&name, directories, host_module_dir)?
+            {
                 dependencies.insert(name.into_owned(), path);
                 continue 'dependencies;
             }
@@ -1619,7 +2053,7 @@ fn candidate_cjos(package: &Package, directories: &[PathBuf]) -> Result<BTreeMap
             if key == local || dependencies.contains_key(key.as_ref()) {
                 continue;
             }
-            let path = resolve_cjo(&key, directories)?
+            let path = resolve_cjo_with_host_fallback(&key, directories, host_module_dir)?
                 .with_context(|| format!("unresolved Cangjie standard dependency {name}"))?;
             dependencies.insert(key.into_owned(), path);
         }
@@ -1633,10 +2067,20 @@ fn macro_library(name: &str, cjo: &Path, sdk: &Sdk) -> Result<PathBuf> {
     let path = if org.is_none()
         && let Some(name) = package.strip_prefix("std.")
     {
-        sdk.home
+        let file = format!("libcangjie-std-{name}.{extension}");
+        let primary = sdk
+            .home
             .join("runtime/lib")
             .join(&sdk.host.tuple)
-            .join(format!("libcangjie-std-{name}.{extension}"))
+            .join(&file);
+        if is_file(&primary)? {
+            primary
+        } else {
+            sdk.compiler_root
+                .join("runtime/lib")
+                .join(&sdk.host.tuple)
+                .join(file)
+        }
     } else {
         cjo.with_file_name(format!(
             "lib-macro_{}.{extension}",
@@ -1795,11 +2239,17 @@ impl Hasher {
             "DYLD_INSERT_LIBRARIES",
         ] {
             if env_value(env, variable).is_some_and(|value| !value.is_empty()) {
-                bail!("Cangjie compiler uses {variable}");
+                return Err(cannot_cache(
+                    "Cangjie loader environment",
+                    format!("Cangjie compiler uses {variable}"),
+                ));
             }
         }
         if !matches!(self.compiler.backend(), Some("cjnative" | "cjcj")) {
-            bail!("unsupported Cangjie compiler backend");
+            return Err(cannot_cache(
+                "Cangjie unsupported backend",
+                "unsupported Cangjie compiler backend",
+            ));
         }
         let sdk = Sdk::new(&self.compiler, &self.args, cwd, env)?;
         let paths = env_paths(env, "PATH", cwd);
@@ -1820,16 +2270,58 @@ impl Hasher {
         let args = self.args.clone();
         let cwd_owned = cwd.to_owned();
         let env_owned = env.to_owned();
-        let (sources, mut stamps, staging, scan_args, fingerprint) = pool
+        let (sources, mut stamps, staging, scan_args, fingerprint, pgo_profile) = pool
             .spawn_blocking({
                 let compiler = self.compiler.clone();
                 let sdk = sdk.clone();
                 move || -> Result<_> {
+                    let mut toolchain_dirs = Vec::with_capacity(args.toolchain_dirs.len());
+                    for dir in &args.toolchain_dirs {
+                        let resolved = cwd_owned.join(dir);
+                        if !resolved.is_dir() {
+                            return Err(cannot_cache(
+                                "Cangjie unsupported toolchain directory",
+                                format!(
+                                    "Cangjie -B/--toolchain directory does not exist: {}",
+                                    resolved.display()
+                                ),
+                            ));
+                        }
+                        toolchain_dirs.push(resolved);
+                    }
                     let sources = args.source_files(&cwd_owned)?;
                     let mut stamps = BTreeMap::new();
                     for path in sources.iter().chain([&compiler.executable]) {
                         stamps.insert(path.clone(), file_stamp(path)?);
                     }
+                    let pgo_profile = if let Some(profile) = &args.pgo_profile {
+                        let resolved = cwd_owned.join(profile);
+                        let canonical = fs::canonicalize(&resolved).map_err(|error| {
+                            cannot_cache(
+                                "Cangjie missing PGO profile",
+                                format!(
+                                    "Cangjie PGO profile could not be resolved {}: {error}",
+                                    resolved.display()
+                                ),
+                            )
+                        })?;
+                        let stamp = file_stamp(&resolved).map_err(|error| {
+                            cannot_cache("Cangjie missing PGO profile", error.to_string())
+                        })?;
+                        stamps.insert(resolved.clone(), stamp);
+                        if canonical != resolved {
+                            let canonical_stamp = file_stamp(&canonical).map_err(|error| {
+                                cannot_cache("Cangjie missing PGO profile", error.to_string())
+                            })?;
+                            stamps.insert(canonical.clone(), canonical_stamp);
+                        }
+                        let digest = compiler.tool_digest(&canonical).map_err(|error| {
+                            cannot_cache("Cangjie missing PGO profile", error.to_string())
+                        })?;
+                        Some(digest)
+                    } else {
+                        None
+                    };
                     for dir in &args.cfg_dirs {
                         let path = cwd_owned.join(dir).join("cfg.toml");
                         if is_file(&path)? {
@@ -1838,8 +2330,16 @@ impl Hasher {
                     }
                     let (staging, scan_args) =
                         args.source_scan(&sources, &cwd_owned, &env_owned)?;
-                    let fingerprint = compiler.fingerprint(&sdk, &paths, &loader_paths)?;
-                    Ok((sources, stamps, staging, scan_args, fingerprint))
+                    let fingerprint =
+                        compiler.fingerprint(&sdk, &paths, &loader_paths, &toolchain_dirs)?;
+                    Ok((
+                        sources,
+                        stamps,
+                        staging,
+                        scan_args,
+                        fingerprint,
+                        pgo_profile,
+                    ))
                 }
             })
             .await??;
@@ -1859,17 +2359,23 @@ impl Hasher {
         }
 
         let outputs = self.args.output_files(&package, &sdk.target, cwd)?;
+        let forbidden_sidecars = self.args.forbidden_sidecars(&outputs, &sdk.target);
         let package_key = canonical_package_name(&package.package)?.into_owned();
         let mut search = sdk.import_dirs(&self.args, cwd, env);
-        let mut pending = candidate_cjos(&package, &search)?;
+        let host_module_dir = sdk
+            .is_cross()
+            .then(|| sdk.host_module_dir())
+            .filter(|dir| dir.is_dir());
+        let mut pending = candidate_cjos_with_host(&package, &search, host_module_dir.as_deref())?;
         if self.args.test || self.args.test_only {
             for name in [
                 "std.unittest",
                 "std.unittest.mock",
                 "std.unittest.testmacro",
             ] {
-                let path = resolve_cjo(name, &search)?
-                    .with_context(|| format!("unresolved test dependency {name}"))?;
+                let path =
+                    resolve_cjo_with_host_fallback(name, &search, host_module_dir.as_deref())?
+                        .with_context(|| format!("unresolved test dependency {name}"))?;
                 pending.insert(name.to_owned(), path);
             }
         }
@@ -1917,7 +2423,11 @@ impl Hasher {
             if dependency.is_macro {
                 macros.insert(macro_library(&name, &path, &sdk)?);
             }
-            pending.extend(candidate_cjos(&dependency, &search)?);
+            pending.extend(candidate_cjos_with_host(
+                &dependency,
+                &search,
+                host_module_dir.as_deref(),
+            )?);
             dependencies.insert(name, (path, file_digest, dependency.is_macro));
         }
 
@@ -2054,11 +2564,14 @@ impl Hasher {
             let cache_env = key_environment(&env, executes_macros);
             let mut key = Digest::new();
             (
-                "cangjie-v2",
+                "cangjie-v3",
                 fingerprint,
                 args.key_args.as_slice(),
                 args.responses.as_slice(),
                 package_key,
+                &sdk.host.tuple,
+                &sdk.target.tuple,
+                pgo_profile,
                 inputs,
                 output_paths,
                 cache_env,
@@ -2086,6 +2599,7 @@ impl Hasher {
                 key: key.finish(),
                 outputs,
                 previous_outputs,
+                forbidden_sidecars,
                 inputs: stamps,
                 missing_inputs,
                 sources,
@@ -2146,7 +2660,10 @@ impl<T: CommandCreatorSync> Compiler<T> for Cangjie {
             }
             Err(error) => {
                 debug!("Cangjie cache preparation failed: {error:#}");
-                CompilerArguments::CannotCache("Cangjie unresolved inputs or outputs", None)
+                let reason = error
+                    .downcast_ref::<CannotCacheError>()
+                    .map_or("Cangjie unresolved inputs or outputs", |err| err.reason);
+                CompilerArguments::CannotCache(reason, None)
             }
         }
     }
@@ -2197,6 +2714,7 @@ impl<T: CommandCreatorSync> CompilerHasher<T> for Hasher {
                 env,
                 outputs: prepared.outputs,
                 previous_outputs: prepared.previous_outputs,
+                forbidden_sidecars: prepared.forbidden_sidecars,
                 inputs: prepared.inputs,
                 missing_inputs: prepared.missing_inputs,
                 sources: prepared.sources,
@@ -2282,6 +2800,13 @@ impl<T: CommandCreatorSync> Compilation<T> for CangjieCompilation {
         {
             return false;
         }
+        if self
+            .forbidden_sidecars
+            .iter()
+            .any(|path| fs::symlink_metadata(path).is_ok())
+        {
+            return false;
+        }
         self.outputs
             .iter()
             .zip(&self.previous_outputs)
@@ -2322,6 +2847,7 @@ mod test {
             os: "linux",
             arch: "x86_64",
             tuple: "linux_x86_64_cjnative".into(),
+            effective_triple: "x86_64-linux-gnu".into(),
         }
     }
 
@@ -2930,7 +3456,7 @@ mod test {
         let cwd = dir.path();
         let args = parse(&["-p", "pkg", "--output-type=staticlib"], cwd);
         let sdk = Sdk::new(&compiler, &args, cwd, &[]).unwrap();
-        let mut key = compiler.fingerprint(&sdk, &[], &[]).unwrap();
+        let mut key = compiler.fingerprint(&sdk, &[], &[], &[]).unwrap();
         let frontend = format!("bin/cjc-frontend{}", env::consts::EXE_SUFFIX);
         for path in [
             "bin/cjc",
@@ -2938,17 +3464,17 @@ mod test {
             "runtime/lib/linux_x86_64_cjnative/libcangjie-runtime.so",
         ] {
             fs::write(cwd.join(path), "replacement").unwrap();
-            let next = compiler.fingerprint(&sdk, &[], &[]).unwrap();
+            let next = compiler.fingerprint(&sdk, &[], &[], &[]).unwrap();
             assert_ne!(key, next, "{path}");
             key = next;
         }
         compiler.version.push_str("other build");
-        assert_ne!(key, compiler.fingerprint(&sdk, &[], &[]).unwrap());
+        assert_ne!(key, compiler.fingerprint(&sdk, &[], &[], &[]).unwrap());
         let other = cwd.join("bin/cjc-stage0");
         fs::copy(&compiler.executable, &other).unwrap();
-        let previous = compiler.fingerprint(&sdk, &[], &[]).unwrap();
+        let previous = compiler.fingerprint(&sdk, &[], &[], &[]).unwrap();
         compiler.executable = other;
-        assert_ne!(previous, compiler.fingerprint(&sdk, &[], &[]).unwrap());
+        assert_ne!(previous, compiler.fingerprint(&sdk, &[], &[], &[]).unwrap());
     }
 
     #[test]
@@ -3138,7 +3664,7 @@ mod test {
             .join("modules/windows_x86_64_cjnative/std.core.cjo");
         let imported_cjo = cwd.join("import/build.dep.cjo");
         let archive = cwd.join("import/libbuild.dep.a");
-        let fingerprint = compiler.fingerprint(&sdk, &[], &[]).unwrap();
+        let fingerprint = compiler.fingerprint(&sdk, &[], &[], &[]).unwrap();
         for (path, name) in [(&sdk_cjo, "std.core"), (&imported_cjo, "build.dep")] {
             fs::write(path, name).unwrap();
             let dependency = LEAF_SCAN.replace("build.leaf", name);
@@ -3222,7 +3748,7 @@ mod test {
             "--import-path=import",
         ];
         let sdk = Sdk::new(&compiler, &parse(&options, cwd), cwd, &[]).unwrap();
-        let fingerprint = compiler.fingerprint(&sdk, &[], &[]).unwrap();
+        let fingerprint = compiler.fingerprint(&sdk, &[], &[], &[]).unwrap();
         let dependency = LEAF_SCAN.replace("build.leaf", alias);
         compiler.scans.lock().unwrap().insert(
             (fingerprint, digest_file(&cjo).unwrap()),
@@ -3277,7 +3803,7 @@ mod test {
             "--lto=full",
         ];
         let sdk = Sdk::new(&compiler, &parse(&options, cwd), cwd, &[]).unwrap();
-        let fingerprint = compiler.fingerprint(&sdk, &[], &[]).unwrap();
+        let fingerprint = compiler.fingerprint(&sdk, &[], &[], &[]).unwrap();
         compiler.scans.lock().unwrap().insert(
             (fingerprint, digest_file(&cjo).unwrap()),
             package_scan(dep_scan.as_bytes()).unwrap(),
@@ -3368,7 +3894,7 @@ mod test {
                 Vec::new()
             };
             let sdk = Sdk::new(&compiler, &parse(&options, cwd), cwd, &env).unwrap();
-            let fingerprint = compiler.fingerprint(&sdk, &[], &[]).unwrap();
+            let fingerprint = compiler.fingerprint(&sdk, &[], &[], &[]).unwrap();
             compiler.scans.lock().unwrap().insert(
                 (fingerprint, digest_file(&cjo).unwrap()),
                 descriptor.clone(),
@@ -3463,7 +3989,7 @@ mod test {
         }
         // Seed the scan cache with the driver descriptors for this fixture.
         let sdk = Sdk::new(&compiler, &parse(&options, cwd), cwd, &[]).unwrap();
-        let fingerprint = compiler.fingerprint(&sdk, &[], &[]).unwrap();
+        let fingerprint = compiler.fingerprint(&sdk, &[], &[], &[]).unwrap();
         for (path, scan) in [
             ("import/build.dep.cjo", DEP_SCAN),
             ("import/build.leaf.cjo", LEAF_SCAN),
@@ -3516,7 +4042,7 @@ mod test {
         fs::copy(env::current_exe().unwrap(), &library).unwrap();
 
         let sdk = Sdk::new(&compiler, &parse(&options, cwd), cwd, &[]).unwrap();
-        let fingerprint = compiler.fingerprint(&sdk, &[], &[]).unwrap();
+        let fingerprint = compiler.fingerprint(&sdk, &[], &[], &[]).unwrap();
         let mut descriptor = package_scan(DEP_SCAN.as_bytes()).unwrap();
         descriptor.is_macro = true;
         descriptor.dependencies.clear();
@@ -3614,5 +4140,1109 @@ mod test {
         assert!(error.is::<DecompressionFailure>());
         assert_eq!(fs::read(&files[0].path).unwrap(), b"existing product");
         assert_eq!(fs::read(&files[1].path).unwrap(), b"interface");
+    }
+
+    #[tokio::test]
+    async fn pgo_instr_use_hashes_profile_content_and_rejects_invalid_or_gen() {
+        let (dir, compiler) = fixture();
+        let cwd = dir.path();
+        fs::write(cwd.join("pkg/a.cj"), b"package build.leaf").unwrap();
+        let profile = cwd.join("profile.profdata");
+        fs::write(&profile, b"profdata-v1").unwrap();
+
+        let base = ["-p", "pkg", "--output-type=staticlib"];
+        let no_pgo = prepare_with_scan(&compiler, cwd, &base, &[], LEAF_SCAN)
+            .await
+            .unwrap();
+
+        let mut pgo_keys = BTreeSet::new();
+        for flags in [
+            vec!["--pgo-instr-use=profile.profdata"],
+            vec!["--pgo-instr-use", "profile.profdata"],
+            vec!["--pgo-use=profile.profdata"],
+            vec!["--pgo-use", "profile.profdata"],
+        ] {
+            let options = [&base[..], &flags].concat();
+            let prepared = prepare_with_scan(&compiler, cwd, &options, &[], LEAF_SCAN)
+                .await
+                .unwrap();
+            assert!(prepared.inputs.contains_key(&profile));
+            pgo_keys.insert(prepared.key);
+        }
+        assert_eq!(pgo_keys.len(), 1);
+        let pgo_v1_key = pgo_keys.into_iter().next().unwrap();
+        assert_ne!(no_pgo.key, pgo_v1_key);
+
+        // Relocated identical profile content shares the same cjnative cache key.
+        let moved = cwd.join("relocated/copied.profdata");
+        fs::create_dir_all(moved.parent().unwrap()).unwrap();
+        fs::write(&moved, b"profdata-v1").unwrap();
+        let moved_key = prepare_with_scan(
+            &compiler,
+            cwd,
+            &[
+                "-p",
+                "pkg",
+                "--output-type=staticlib",
+                &format!("--pgo-instr-use={}", moved.display()),
+            ],
+            &[],
+            LEAF_SCAN,
+        )
+        .await
+        .unwrap()
+        .key;
+        assert_eq!(moved_key, pgo_v1_key);
+
+        // Modifying profile content invalidates both mid-compile checks and cache keys.
+        let before_edit = prepare_with_scan(
+            &compiler,
+            cwd,
+            &[
+                "-p",
+                "pkg",
+                "--output-type=staticlib",
+                "--pgo-instr-use=profile.profdata",
+            ],
+            &[],
+            LEAF_SCAN,
+        )
+        .await
+        .unwrap();
+        fs::write(&profile, b"profdata-v2-changed").unwrap();
+        assert!(!inputs_unchanged(
+            &before_edit.inputs,
+            &before_edit.missing_inputs
+        ));
+        let pgo_v2_key = prepare_with_scan(
+            &compiler,
+            cwd,
+            &[
+                "-p",
+                "pkg",
+                "--output-type=staticlib",
+                "--pgo-instr-use=profile.profdata",
+            ],
+            &[],
+            LEAF_SCAN,
+        )
+        .await
+        .unwrap()
+        .key;
+        assert_ne!(pgo_v1_key, pgo_v2_key);
+
+        #[cfg(unix)]
+        {
+            let link = cwd.join("linked.profdata");
+            std::os::unix::fs::symlink("profile.profdata", &link).unwrap();
+            let linked = prepare_with_scan(
+                &compiler,
+                cwd,
+                &[
+                    "-p",
+                    "pkg",
+                    "--output-type=staticlib",
+                    "--pgo-instr-use=linked.profdata",
+                ],
+                &[],
+                LEAF_SCAN,
+            )
+            .await
+            .unwrap();
+            assert_eq!(linked.key, pgo_v2_key);
+            fs::write(&profile, b"profdata-v3-via-link").unwrap();
+            assert!(!inputs_unchanged(&linked.inputs, &linked.missing_inputs));
+        }
+
+        // Missing file or directory fails closed with a dedicated stat reason.
+        let dir_profile = cwd.join("dir.profdata");
+        fs::create_dir(&dir_profile).unwrap();
+        for bad in ["missing.profdata", "dir.profdata"] {
+            let result = compiler
+                .prepare_arguments(
+                    &args(&[
+                        "-p",
+                        "pkg",
+                        "--output-type=staticlib",
+                        &format!("--pgo-instr-use={bad}"),
+                    ]),
+                    cwd,
+                    &[],
+                    &new_creator(),
+                    &tokio::runtime::Handle::current(),
+                )
+                .await;
+            assert!(
+                matches!(
+                    result,
+                    CompilerArguments::CannotCache("Cangjie missing PGO profile", None)
+                ),
+                "{bad}"
+            );
+        }
+
+        // Generation flags, invalid extensions, missing values, and repeats stay non-cacheable.
+        for bad_args in [
+            vec!["--pgo-instr-gen"],
+            vec!["--pgo-instr-gen=out.profraw"],
+            vec!["--pgo-gen"],
+            vec!["--pgo-gen=out.profraw"],
+            vec!["--fprofile-generate"],
+            vec!["--fprofile-generate=out.profraw"],
+            vec!["--pgo-instr-use=profile.profdata", "--pgo-instr-gen"],
+            vec!["--pgo-instr-use=profile.profraw"],
+            vec!["--pgo-instr-use=profile.txt"],
+            vec!["--pgo-instr-use="],
+            vec!["--pgo-instr-use"],
+            vec!["--pgo-instr-use", ""],
+            vec![
+                "--pgo-instr-use=profile.profdata",
+                "--pgo-use=profile.profdata",
+            ],
+        ] {
+            let options = [&base[..], &bad_args].concat();
+            assert!(
+                parse_arguments(&args(&options), cwd).is_err(),
+                "{bad_args:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn recognizes_cross_target_triples_and_module_layouts() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        for tuple in [
+            "linux_x86_64_cjnative",
+            "linux_aarch64_cjnative",
+            "linux_ohos_aarch64_cjnative",
+            "linux_ohos_x86_64_cjnative",
+            "linux_ohos_arm_cjnative",
+            "linux_android_aarch64_cjnative",
+            "linux_android_x86_64_cjnative",
+            "linux_android23_arm_cjnative",
+            "darwin_aarch64_cjnative",
+            "darwin_x86_64_cjnative",
+            "ios_aarch64_cjnative",
+            "ios_simulator_aarch64_cjnative",
+            "ios_simulator_x86_64_cjnative",
+            "windows_x86_64_cjnative",
+            "windows_aarch64_cjnative",
+            "wasm32_wasi_cjnative",
+            "wasm32_wasip2_cjnative",
+            "wasm32_wasip3_cjnative",
+            "wasm32_js_cjnative",
+        ] {
+            fs::create_dir_all(home.join("modules").join(tuple)).unwrap();
+        }
+        for (triple, expected_os, expected_arch, expected_tuple) in [
+            (
+                "x86_64-unknown-linux-gnu",
+                "linux",
+                "x86_64",
+                "linux_x86_64_cjnative",
+            ),
+            (
+                "x86_64-linux-gnu",
+                "linux",
+                "x86_64",
+                "linux_x86_64_cjnative",
+            ),
+            (
+                "aarch64-unknown-linux-gnu",
+                "linux",
+                "aarch64",
+                "linux_aarch64_cjnative",
+            ),
+            (
+                "arm64-linux-gnu",
+                "linux",
+                "aarch64",
+                "linux_aarch64_cjnative",
+            ),
+            (
+                "aarch64-apple-darwin",
+                "darwin",
+                "aarch64",
+                "darwin_aarch64_cjnative",
+            ),
+            (
+                "arm64-apple-darwin",
+                "darwin",
+                "aarch64",
+                "darwin_aarch64_cjnative",
+            ),
+            (
+                "x86_64-apple-darwin",
+                "darwin",
+                "x86_64",
+                "darwin_x86_64_cjnative",
+            ),
+            ("arm64-apple-ios", "ios", "aarch64", "ios_aarch64_cjnative"),
+            (
+                "arm64-apple-ios17.5",
+                "ios",
+                "aarch64",
+                "ios_aarch64_cjnative",
+            ),
+            (
+                "aarch64-apple-ios-simulator",
+                "ios",
+                "aarch64",
+                "ios_simulator_aarch64_cjnative",
+            ),
+            (
+                "arm64-apple-ios17.5-simulator",
+                "ios",
+                "aarch64",
+                "ios_simulator_aarch64_cjnative",
+            ),
+            (
+                "x86_64-apple-ios-simulator",
+                "ios",
+                "x86_64",
+                "ios_simulator_x86_64_cjnative",
+            ),
+            (
+                "x86_64-w64-mingw32",
+                "windows",
+                "x86_64",
+                "windows_x86_64_cjnative",
+            ),
+            (
+                "x86_64-windows-gnu",
+                "windows",
+                "x86_64",
+                "windows_x86_64_cjnative",
+            ),
+            (
+                "aarch64-windows-gnu",
+                "windows",
+                "aarch64",
+                "windows_aarch64_cjnative",
+            ),
+            ("wasm32-wasi", "wasi", "wasm32", "wasm32_wasi_cjnative"),
+            (
+                "wasm32-unknown-wasi",
+                "wasi",
+                "wasm32",
+                "wasm32_wasi_cjnative",
+            ),
+            ("wasm32-wasip1", "wasi", "wasm32", "wasm32_wasi_cjnative"),
+            (
+                "wasm32-unknown-wasip1",
+                "wasi",
+                "wasm32",
+                "wasm32_wasi_cjnative",
+            ),
+            (
+                "wasm32-wasip2",
+                "wasip2",
+                "wasm32",
+                "wasm32_wasip2_cjnative",
+            ),
+            (
+                "wasm32-unknown-wasip2",
+                "wasip2",
+                "wasm32",
+                "wasm32_wasip2_cjnative",
+            ),
+            (
+                "wasm32-wasip3",
+                "wasip3",
+                "wasm32",
+                "wasm32_wasip3_cjnative",
+            ),
+            (
+                "wasm32-unknown-wasip3",
+                "wasip3",
+                "wasm32",
+                "wasm32_wasip3_cjnative",
+            ),
+            ("wasm32-js", "js", "wasm32", "wasm32_js_cjnative"),
+            ("wasm32-unknown-js", "js", "wasm32", "wasm32_js_cjnative"),
+            (
+                "aarch64-linux-android",
+                "linux",
+                "aarch64",
+                "linux_android_aarch64_cjnative",
+            ),
+            (
+                "aarch64-linux-android31",
+                "linux",
+                "aarch64",
+                "linux_android_aarch64_cjnative",
+            ),
+            (
+                "aarch64-unknown-linux-android31",
+                "linux",
+                "aarch64",
+                "linux_android_aarch64_cjnative",
+            ),
+            (
+                "x86_64-linux-android31",
+                "linux",
+                "x86_64",
+                "linux_android_x86_64_cjnative",
+            ),
+            (
+                "arm-linux-android",
+                "linux",
+                "arm",
+                "linux_android23_arm_cjnative",
+            ),
+            (
+                "arm-linux-android23",
+                "linux",
+                "arm",
+                "linux_android23_arm_cjnative",
+            ),
+            (
+                "aarch64-linux-ohos",
+                "linux",
+                "aarch64",
+                "linux_ohos_aarch64_cjnative",
+            ),
+            (
+                "x86_64-linux-ohos",
+                "linux",
+                "x86_64",
+                "linux_ohos_x86_64_cjnative",
+            ),
+            ("arm-linux-ohos", "linux", "arm", "linux_ohos_arm_cjnative"),
+        ] {
+            let target = Target::new(triple, home).unwrap_or_else(|e| panic!("{triple}: {e}"));
+            assert_eq!(target.os, expected_os, "{triple}");
+            assert_eq!(target.arch, expected_arch, "{triple}");
+            assert_eq!(target.tuple, expected_tuple, "{triple}");
+        }
+
+        // Legacy macOS and API-versioned Android module directory names also resolve.
+        let legacy = tempfile::tempdir().unwrap();
+        for tuple in ["macos_aarch64_cjnative", "linux_android31_aarch64_cjnative"] {
+            fs::create_dir_all(legacy.path().join("modules").join(tuple)).unwrap();
+        }
+        assert_eq!(
+            Target::new("aarch64-apple-darwin", legacy.path())
+                .unwrap()
+                .tuple,
+            "macos_aarch64_cjnative"
+        );
+        assert_eq!(
+            Target::new("aarch64-linux-android31", legacy.path())
+                .unwrap()
+                .tuple,
+            "linux_android31_aarch64_cjnative"
+        );
+
+        for bad in [
+            "riscv64-unknown-linux-gnu",
+            "wasm32-unknown-emscripten",
+            "wasm32-wasip4",
+            "wasm32-foo-wasi",
+            "aarch64-linux-android22",
+            "aarch64-linux-androidabc",
+            "arm64-apple-ios17.5.1",
+            "x86_64-pc-windows-msvc",
+            "x86_64-linux-mingw32",
+            "bad",
+        ] {
+            assert!(Target::new(bad, home).is_err(), "{bad}");
+        }
+    }
+
+    #[tokio::test]
+    async fn cross_compilation_caches_non_linking_products_and_rejects_linking() {
+        let (dir, compiler) = fixture();
+        let cwd = dir.path();
+        fs::write(cwd.join("pkg/a.cj"), b"package build.leaf").unwrap();
+        for tuple in [
+            "darwin_aarch64_cjnative",
+            "windows_x86_64_cjnative",
+            "wasm32_wasip2_cjnative",
+            "wasm32_js_cjnative",
+            "linux_aarch64_cjnative",
+        ] {
+            fs::create_dir_all(cwd.join("modules").join(tuple)).unwrap();
+        }
+
+        // Every non-linking product is cacheable across targets and keyed by target tuple.
+        for product in ["staticlib", "obj", "chir", "bc"] {
+            let output_type = format!("--output-type={product}");
+            let mut keys = BTreeSet::new();
+            for target in [
+                None,
+                Some("--target=aarch64-apple-darwin"),
+                Some("--target=x86_64-w64-mingw32"),
+                Some("--target=wasm32-unknown-wasip2"),
+                Some("--target=wasm32-unknown-js"),
+                Some("--target=aarch64-unknown-linux-gnu"),
+            ] {
+                let mut options = vec!["-p", "pkg", &output_type];
+                if let Some(flag) = target {
+                    options.push(flag);
+                }
+                let prepared = prepare_with_scan(&compiler, cwd, &options, &[], LEAF_SCAN)
+                    .await
+                    .unwrap_or_else(|e| panic!("{options:?}: {e}"));
+                assert!(keys.insert(prepared.key), "{options:?}");
+            }
+        }
+
+        // Target stdlib .cjo dependencies come from modules/<target.tuple>, not host modules.
+        let host_core = cwd.join("modules/linux_x86_64_cjnative/std/std.core.cjo");
+        let darwin_core = cwd.join("modules/darwin_aarch64_cjnative/std/std.core.cjo");
+        for path in [&host_core, &darwin_core] {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, b"core-v1").unwrap();
+        }
+        let std_scan = r#"{"package":"build.leaf","isMacro":false,"dependencies":[],"std-dependencies":[{"std.core":[]}],"product":true}"#;
+        let core_scan = LEAF_SCAN.replace("build.leaf", "std.core");
+        let darwin_opts = [
+            "-p",
+            "pkg",
+            "--output-type=staticlib",
+            "--target=aarch64-apple-darwin",
+        ];
+        let seed_core = |bytes: &[u8]| {
+            fs::write(&darwin_core, bytes).unwrap();
+            let creator = new_creator();
+            let std_scan_owned = std_scan.to_owned();
+            let core_scan_owned = core_scan.clone();
+            next_command_calls(&creator, move |args| {
+                assert!(args.iter().any(|arg| arg == "--scan-dependency"));
+                Ok(MockChild::new(exit_status(0), &std_scan_owned, ""))
+            });
+            next_command_calls(&creator, move |args| {
+                assert!(args.iter().any(|arg| arg == "--scan-dependency"));
+                Ok(MockChild::new(exit_status(0), &core_scan_owned, ""))
+            });
+            creator
+        };
+        let creator1 = seed_core(b"darwin-core-v1");
+        let first = Hasher {
+            compiler: compiler.clone(),
+            args: parse(&darwin_opts, cwd),
+            prepared: None,
+        }
+        .prepare(&creator1, cwd, &[], &tokio::runtime::Handle::current())
+        .await
+        .unwrap();
+        assert!(first.inputs.contains_key(&darwin_core));
+        assert!(!first.inputs.contains_key(&host_core));
+
+        // Editing host std.core does not invalidate the Darwin cross-compile key.
+        fs::write(&host_core, b"host-core-edited").unwrap();
+        let creator2 = new_creator();
+        let std_scan_owned = std_scan.to_owned();
+        next_command_calls(&creator2, move |_| {
+            Ok(MockChild::new(exit_status(0), &std_scan_owned, ""))
+        });
+        let unchanged = Hasher {
+            compiler: compiler.clone(),
+            args: parse(&darwin_opts, cwd),
+            prepared: None,
+        }
+        .prepare(&creator2, cwd, &[], &tokio::runtime::Handle::current())
+        .await
+        .unwrap();
+        assert_eq!(first.key, unchanged.key);
+
+        // Editing Darwin std.core invalidates the Darwin cross-compile key.
+        let creator3 = seed_core(b"darwin-core-v2");
+        let edited = Hasher {
+            compiler: compiler.clone(),
+            args: parse(&darwin_opts, cwd),
+            prepared: None,
+        }
+        .prepare(&creator3, cwd, &[], &tokio::runtime::Handle::current())
+        .await
+        .unwrap();
+        assert_ne!(first.key, edited.key);
+
+        // Cross-compiled linking products fail with dedicated clear stat reasons.
+        let toolchain = cwd.join("cross-bin");
+        fs::create_dir(&toolchain).unwrap();
+        for options in [
+            vec![
+                "-p",
+                "pkg",
+                "--output-type=dylib",
+                "--target=aarch64-apple-darwin",
+            ],
+            vec![
+                "-p",
+                "pkg",
+                "--output-type=dylib",
+                "--target=aarch64-apple-darwin",
+                "-Bcross-bin",
+            ],
+            vec![
+                "-p",
+                "pkg",
+                "--compile-macro",
+                "--target=wasm32-unknown-wasip2",
+            ],
+        ] {
+            let result = compiler
+                .prepare_arguments(
+                    &args(&options),
+                    cwd,
+                    &[],
+                    &new_creator(),
+                    &tokio::runtime::Handle::current(),
+                )
+                .await;
+            assert!(
+                matches!(
+                    result,
+                    CompilerArguments::CannotCache("Cangjie cross-compilation linking", None)
+                ),
+                "{options:?}"
+            );
+        }
+
+        // Cross-compiled executables keep executable linking rejection.
+        let exe_result = compiler
+            .prepare_arguments(
+                &args(&["-p", "pkg", "--target=aarch64-apple-darwin"]),
+                cwd,
+                &[],
+                &new_creator(),
+                &tokio::runtime::Handle::current(),
+            )
+            .await;
+        assert!(matches!(
+            exe_result,
+            CompilerArguments::CannotCache("Cangjie executable linking", None)
+        ));
+
+        // Distinct error buckets for missing target modules vs unsupported targets vs native LTO.
+        let missing_modules = compiler
+            .prepare_arguments(
+                &args(&[
+                    "-p",
+                    "pkg",
+                    "--output-type=staticlib",
+                    "--target=x86_64-apple-darwin",
+                ]),
+                cwd,
+                &[],
+                &new_creator(),
+                &tokio::runtime::Handle::current(),
+            )
+            .await;
+        assert!(matches!(
+            missing_modules,
+            CompilerArguments::CannotCache("Cangjie missing target modules", None)
+        ));
+
+        // --freestanding succeeds even without target modules installed.
+        prepare_with_scan(
+            &compiler,
+            cwd,
+            &[
+                "-p",
+                "pkg",
+                "--output-type=staticlib",
+                "--freestanding",
+                "--target=x86_64-apple-darwin",
+            ],
+            &[],
+            LEAF_SCAN,
+        )
+        .await
+        .unwrap();
+
+        let unsupported_target = compiler
+            .prepare_arguments(
+                &args(&[
+                    "-p",
+                    "pkg",
+                    "--output-type=staticlib",
+                    "--target=riscv64-unknown-linux-gnu",
+                ]),
+                cwd,
+                &[],
+                &new_creator(),
+                &tokio::runtime::Handle::current(),
+            )
+            .await;
+        assert!(matches!(
+            unsupported_target,
+            CompilerArguments::CannotCache("Cangjie unsupported target", None)
+        ));
+
+        let darwin_native_lto = compiler
+            .prepare_arguments(
+                &args(&[
+                    "-p",
+                    "pkg",
+                    "--output-type=staticlib",
+                    "--lto=full",
+                    "--lto-staticlib-format=native",
+                    "--target=aarch64-apple-darwin",
+                ]),
+                cwd,
+                &[],
+                &new_creator(),
+                &tokio::runtime::Handle::current(),
+            )
+            .await;
+        assert!(matches!(
+            darwin_native_lto,
+            CompilerArguments::CannotCache("Cangjie cross-compilation native LTO", None)
+        ));
+    }
+
+    #[tokio::test]
+    async fn toolchain_dir_option_hashes_tools_for_non_linking_and_rejects_linking() {
+        let (dir, compiler) = fixture();
+        let cwd = dir.path();
+        fs::write(cwd.join("pkg/a.cj"), b"package build.leaf").unwrap();
+        fs::create_dir_all(cwd.join("modules/darwin_aarch64_cjnative")).unwrap();
+
+        let tc1 = cwd.join("tc1");
+        let tc2 = cwd.join("tc2");
+        let path_bin = cwd.join("path-bin");
+        for d in [&tc1, &tc2, &path_bin] {
+            fs::create_dir_all(d).unwrap();
+        }
+        let write_exec = |path: &Path, body: &[u8]| {
+            fs::write(path, body).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+        };
+        let ar_name = format!("ar{}", env::consts::EXE_SUFFIX);
+        write_exec(&path_bin.join(&ar_name), b"host-ar");
+        let env = vec![(OsString::from("PATH"), path_bin.as_os_str().to_owned())];
+
+        // All -B / --toolchain spellings work for cross staticlib and share keys across identical relocated dirs.
+        let mut keys = BTreeSet::new();
+        for flags in [
+            vec![format!("-B{}", tc1.display())],
+            vec!["-B".to_owned(), tc1.display().to_string()],
+            vec![format!("-B={}", tc1.display())],
+            vec![format!("--toolchain={}", tc1.display())],
+            vec!["--toolchain".to_owned(), tc1.display().to_string()],
+            vec![format!("-B{}", tc2.display())],
+        ] {
+            let mut options = vec![
+                "-p",
+                "pkg",
+                "--output-type=staticlib",
+                "--target=aarch64-apple-darwin",
+            ];
+            let borrowed: Vec<&str> = flags.iter().map(String::as_str).collect();
+            options.extend(borrowed);
+            let prepared = prepare_with_scan(&compiler, cwd, &options, &env, LEAF_SCAN)
+                .await
+                .unwrap_or_else(|e| panic!("{options:?}: {e}"));
+            keys.insert(prepared.key);
+        }
+        assert_eq!(keys.len(), 1);
+        let empty_tc_key = keys.into_iter().next().unwrap();
+
+        // Adding `ar` in -B changes the key even when PATH already has identical `ar` bytes,
+        // because -B overrides bundled llvm-ar.
+        write_exec(&tc1.join(&ar_name), b"host-ar");
+        let with_ar_key = prepare_with_scan(
+            &compiler,
+            cwd,
+            &[
+                "-p",
+                "pkg",
+                "--output-type=staticlib",
+                "--target=aarch64-apple-darwin",
+                &format!("-B{}", tc1.display()),
+            ],
+            &env,
+            LEAF_SCAN,
+        )
+        .await
+        .unwrap()
+        .key;
+        assert_ne!(empty_tc_key, with_ar_key);
+
+        // Editing the tool binary inside -B changes the key.
+        write_exec(&tc1.join(&ar_name), b"override-ar-v2");
+        let edited_ar_key = prepare_with_scan(
+            &compiler,
+            cwd,
+            &[
+                "-p",
+                "pkg",
+                "--output-type=staticlib",
+                "--target=aarch64-apple-darwin",
+                &format!("-B{}", tc1.display()),
+            ],
+            &env,
+            LEAF_SCAN,
+        )
+        .await
+        .unwrap()
+        .key;
+        assert_ne!(with_ar_key, edited_ar_key);
+
+        // Missing or non-directory -B fails closed with a dedicated stat reason.
+        let not_a_dir = cwd.join("not_a_dir");
+        fs::write(&not_a_dir, b"file").unwrap();
+        for bad in ["missing-tc", "not_a_dir"] {
+            let result = compiler
+                .prepare_arguments(
+                    &args(&["-p", "pkg", "--output-type=staticlib", &format!("-B{bad}")]),
+                    cwd,
+                    &env,
+                    &new_creator(),
+                    &tokio::runtime::Handle::current(),
+                )
+                .await;
+            assert!(
+                matches!(
+                    result,
+                    CompilerArguments::CannotCache("Cangjie unsupported toolchain directory", None)
+                ),
+                "{bad}"
+            );
+        }
+
+        // Native linking builds with -B stay non-cacheable.
+        for product in ["--output-type=dylib", "--compile-macro"] {
+            let result = compiler
+                .prepare_arguments(
+                    &args(&["-p", "pkg", product, &format!("-B{}", tc1.display())]),
+                    cwd,
+                    &env,
+                    &new_creator(),
+                    &tokio::runtime::Handle::current(),
+                )
+                .await;
+            assert!(
+                matches!(
+                    result,
+                    CompilerArguments::CannotCache("Cangjie external toolchain options", None)
+                ),
+                "{product}"
+            );
+        }
+
+        // Missing values fail parsing.
+        for bad in [
+            vec!["-B"],
+            vec!["-B="],
+            vec!["-B", ""],
+            vec!["--toolchain"],
+            vec!["--toolchain="],
+        ] {
+            let options = [&["-p", "pkg", "--output-type=staticlib"][..], &bad].concat();
+            assert!(parse_arguments(&args(&options), cwd).is_err(), "{bad:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn wasm_js_staticlib_tracks_exports_sidecar_and_rejects_providers_dir() {
+        let (dir, compiler) = fixture();
+        let cwd = dir.path();
+        fs::create_dir_all(cwd.join("modules/wasm32_js_cjnative")).unwrap();
+        fs::write(cwd.join("pkg/a.cj"), b"package build.leaf").unwrap();
+
+        let options = [
+            "-p",
+            "pkg",
+            "--output-type=staticlib",
+            "--target=wasm32-unknown-js",
+        ];
+        let prepared = prepare_with_scan(&compiler, cwd, &options, &[], LEAF_SCAN)
+            .await
+            .unwrap();
+        assert_eq!(
+            prepared
+                .outputs
+                .iter()
+                .map(|o| (o.key.as_str(), o.path.as_path(), o.optional))
+                .collect::<Vec<_>>(),
+            [
+                ("product", cwd.join("libbuild.leaf.a").as_path(), false),
+                (
+                    "wasm-js-exports",
+                    cwd.join("libbuild.leaf.a.wasm-js-exports").as_path(),
+                    true
+                ),
+                ("interface", cwd.join("build.leaf.cjo").as_path(), false),
+            ]
+        );
+
+        let mut hasher = Hasher {
+            compiler: compiler.clone(),
+            args: parse(&options, cwd),
+            prepared: Some(prepared),
+        };
+        let storage = crate::cache::disk::DiskCache::new(
+            cwd.join("cache"),
+            1024 * 1024,
+            &tokio::runtime::Handle::current(),
+            crate::config::PreprocessorCacheModeConfig::default(),
+            crate::cache::CacheMode::ReadWrite,
+            Vec::new(),
+        );
+        let result = hasher
+            .generate_hash_key(
+                &new_creator(),
+                cwd.to_owned(),
+                Vec::new(),
+                false,
+                &tokio::runtime::Handle::current(),
+                false,
+                Arc::new(storage),
+                CacheControl::Default,
+            )
+            .await
+            .unwrap();
+
+        fs::write(cwd.join("libbuild.leaf.a"), b"!<arch>\n").unwrap();
+        fs::write(
+            cwd.join("libbuild.leaf.a.wasm-js-exports"),
+            b"# cangjie-wasm-js-exports-v1\n",
+        )
+        .unwrap();
+        fs::write(cwd.join("build.leaf.cjo"), b"interface").unwrap();
+        let ok_output = std::process::Output {
+            status: exit_status(0),
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+        };
+        assert!(result.compilation.validate_local_outputs(&ok_output));
+
+        // If a package produces a .providers/ directory, refuse to cache an incomplete bundle.
+        fs::create_dir(cwd.join("libbuild.leaf.a.providers")).unwrap();
+        assert!(!result.compilation.validate_local_outputs(&ok_output));
+    }
+
+    #[tokio::test]
+    async fn ignores_empty_arguments_without_dropping_missing_option_values() {
+        let (dir, compiler) = fixture();
+        let cwd = dir.path();
+        fs::write(cwd.join("pkg/a.cj"), b"package build.leaf").unwrap();
+
+        let clean = [
+            "-p",
+            "pkg",
+            "--output-type=staticlib",
+            "--lto=full",
+            "-o",
+            "out.bc",
+        ];
+        let with_empty = [
+            "",
+            "-p",
+            "pkg",
+            "--output-type=staticlib",
+            "--lto=full",
+            "",
+            "-o",
+            "out.bc",
+            "",
+        ];
+        let parsed_clean = parse(&clean, cwd);
+        let parsed_empty = parse(&with_empty, cwd);
+        assert_eq!(parsed_clean.key_args, parsed_empty.key_args);
+        assert_eq!(parsed_empty.command, args(&with_empty));
+
+        let key_clean = prepare_with_scan(&compiler, cwd, &clean, &[], LEAF_SCAN)
+            .await
+            .unwrap()
+            .key;
+        let key_empty = prepare_with_scan(&compiler, cwd, &with_empty, &[], LEAF_SCAN)
+            .await
+            .unwrap()
+            .key;
+        assert_eq!(key_clean, key_empty);
+
+        // Empty string as an option value or whitespace-only positional arg still fails.
+        for bad in [
+            vec!["-p", "pkg", "--output-type=staticlib", "-o", ""],
+            vec!["-p", "pkg", "--output-type=staticlib", "--target", ""],
+            vec![
+                "-p",
+                "pkg",
+                "--output-type=staticlib",
+                "--pgo-instr-use",
+                "",
+            ],
+            vec!["-p", "pkg", "--output-type=staticlib", "-B", ""],
+            vec!["-p", "pkg", "--output-type=staticlib", " "],
+        ] {
+            assert!(parse_arguments(&args(&bad), cwd).is_err(), "{bad:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn self_hosted_pgo_instr_use_invalidates_on_profile_content_change() {
+        let (dir, mut compiler) = fixture();
+        compiler.version = VERSION.replace("cjnative", "cjcj");
+        let cwd = dir.path();
+        fs::write(cwd.join("pkg/a.cj"), b"package build.leaf").unwrap();
+        let profile = cwd.join("cjc-selfhost.profdata");
+        fs::write(&profile, b"stage3-profile-v1").unwrap();
+
+        let options = [
+            "-p",
+            "pkg",
+            "--output-type=staticlib",
+            "--pgo-instr-use=cjc-selfhost.profdata",
+        ];
+        let first = prepare_with_scan(&compiler, cwd, &options, &[], LEAF_SCAN)
+            .await
+            .unwrap();
+        let repeat = prepare_with_scan(&compiler, cwd, &options, &[], LEAF_SCAN)
+            .await
+            .unwrap();
+        assert_eq!(first.key, repeat.key);
+
+        fs::write(&profile, b"stage3-profile-v2").unwrap();
+        let second = prepare_with_scan(&compiler, cwd, &options, &[], LEAF_SCAN)
+            .await
+            .unwrap();
+        assert_ne!(first.key, second.key);
+    }
+
+    #[tokio::test]
+    async fn wasm_feature_flags_and_cross_prefixed_toolchain_tools_affect_keys() {
+        let (dir, compiler) = fixture();
+        let cwd = dir.path();
+        fs::write(cwd.join("pkg/a.cj"), b"package build.leaf").unwrap();
+        for tuple in ["wasm32_wasi_cjnative", "linux_aarch64_cjnative"] {
+            fs::create_dir_all(cwd.join("modules").join(tuple)).unwrap();
+        }
+
+        // Wasm feature flags key distinctly, and --wasm-stack-switching is forwarded to scan.
+        let base = [
+            "-p",
+            "pkg",
+            "--output-type=staticlib",
+            "--target=wasm32-unknown-wasi",
+        ];
+        let mut wasm_keys =
+            BTreeSet::from([prepare_with_scan(&compiler, cwd, &base, &[], LEAF_SCAN)
+                .await
+                .unwrap()
+                .key]);
+        for (flag, in_scan) in [
+            ("--wasm-threads", false),
+            ("--wasm-tail-call", false),
+            ("--wasm-relaxed-simd", false),
+            ("--wasm-jspi", false),
+            ("--wasm-stack-switching", true),
+            ("--wasm-wide-arithmetic", false),
+            ("--wasm-fp16", false),
+        ] {
+            let options = [&base[..], &[flag]].concat();
+            let parsed = parse(&options, cwd);
+            assert_eq!(
+                parsed.scan_args.iter().any(|arg| arg == flag),
+                in_scan,
+                "{flag}"
+            );
+            let key = prepare_with_scan(&compiler, cwd, &options, &[], LEAF_SCAN)
+                .await
+                .unwrap()
+                .key;
+            assert!(wasm_keys.insert(key), "{flag}");
+        }
+        assert!(
+            parse_arguments(&args(&[&base[..], &["--wasm-threads=on"]].concat()), cwd).is_err()
+        );
+
+        // Bundled wasm-ld changes invalidate the fingerprint.
+        let wasm_ld = cwd.join(format!(
+            "third_party/llvm/bin/wasm-ld{}",
+            env::consts::EXE_SUFFIX
+        ));
+        fs::create_dir_all(wasm_ld.parent().unwrap()).unwrap();
+        fs::write(&wasm_ld, b"wasm-ld-v1").unwrap();
+        let before_ld = prepare_with_scan(&compiler, cwd, &base, &[], LEAF_SCAN)
+            .await
+            .unwrap()
+            .key;
+        fs::write(&wasm_ld, b"wasm-ld-v2").unwrap();
+        let after_ld = prepare_with_scan(&compiler, cwd, &base, &[], LEAF_SCAN)
+            .await
+            .unwrap()
+            .key;
+        assert_ne!(before_ld, after_ld);
+
+        // Target-prefixed archiver in -B invalidates cross-Linux keys.
+        let tc = cwd.join("aarch64-tc");
+        fs::create_dir_all(&tc).unwrap();
+        let cross_ar = tc.join(format!("aarch64-linux-gnu-ar{}", env::consts::EXE_SUFFIX));
+        let write_exec = |path: &Path, body: &[u8]| {
+            fs::write(path, body).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+        };
+        let linux_cross = [
+            "-p",
+            "pkg",
+            "--output-type=staticlib",
+            "--target=aarch64-unknown-linux-gnu",
+            &format!("-B{}", tc.display()),
+        ];
+        write_exec(&cross_ar, b"aarch64-ar-v1");
+        let first_cross = prepare_with_scan(&compiler, cwd, &linux_cross, &[], LEAF_SCAN)
+            .await
+            .unwrap()
+            .key;
+        write_exec(&cross_ar, b"aarch64-ar-v2");
+        let second_cross = prepare_with_scan(&compiler, cwd, &linux_cross, &[], LEAF_SCAN)
+            .await
+            .unwrap()
+            .key;
+        assert_ne!(first_cross, second_cross);
+    }
+
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    #[tokio::test]
+    async fn cross_compilation_falls_back_to_host_std_macro_modules() {
+        let (dir, compiler) = fixture();
+        let cwd = dir.path();
+        fs::write(cwd.join("pkg/a.cj"), b"package build.leaf").unwrap();
+        fs::create_dir_all(cwd.join("modules/darwin_aarch64_cjnative/std")).unwrap();
+        fs::create_dir_all(cwd.join("modules/linux_x86_64_cjnative/std")).unwrap();
+
+        let host_macro_cjo = cwd.join("modules/linux_x86_64_cjnative/std/std.deriving.cjo");
+        fs::write(&host_macro_cjo, b"host-deriving-cjo").unwrap();
+        let host_macro_so =
+            cwd.join("runtime/lib/linux_x86_64_cjnative/libcangjie-std-deriving.so");
+        fs::copy(env::current_exe().unwrap(), &host_macro_so).unwrap();
+
+        let options = [
+            "-p",
+            "pkg",
+            "--output-type=staticlib",
+            "--target=aarch64-apple-darwin",
+        ];
+        let root_scan = r#"{"package":"build.leaf","isMacro":false,"dependencies":[],"std-dependencies":[{"std.deriving":[]}],"product":true}"#;
+        let mut macro_desc = package_scan(LEAF_SCAN.as_bytes()).unwrap();
+        macro_desc.package = "std.deriving".into();
+        macro_desc.is_macro = true;
+
+        let sdk = Sdk::new(&compiler, &parse(&options, cwd), cwd, &[]).unwrap();
+        let fingerprint = compiler.fingerprint(&sdk, &[], &[], &[]).unwrap();
+        compiler.scans.lock().unwrap().insert(
+            (fingerprint, digest_file(&host_macro_cjo).unwrap()),
+            macro_desc,
+        );
+
+        let prepared = prepare_with_scan(&compiler, cwd, &options, &[], root_scan)
+            .await
+            .unwrap();
+        assert!(prepared.inputs.contains_key(&host_macro_cjo));
+        assert!(prepared.inputs.contains_key(&host_macro_so));
     }
 }
