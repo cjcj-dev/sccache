@@ -302,24 +302,26 @@ impl Cangjie {
                     && native_library_name(name)
             })?;
         }
-        let llvm = sdk.home.join("third_party/llvm");
-        for name in [
-            "opt",
-            "llc",
-            "llvm-ar",
-            "llvm-link",
-            "llvm-objcopy",
-            "ld.lld",
-            "ld64.lld",
-            "wasm-ld",
-        ] {
-            add_file(
-                &mut files,
-                llvm.join("bin")
-                    .join(format!("{name}{}", env::consts::EXE_SUFFIX)),
-            )?;
+        for root in [&sdk.home, &sdk.compiler_root] {
+            let llvm = root.join("third_party/llvm");
+            for name in [
+                "opt",
+                "llc",
+                "llvm-ar",
+                "llvm-link",
+                "llvm-objcopy",
+                "ld.lld",
+                "ld64.lld",
+                "wasm-ld",
+            ] {
+                add_file(
+                    &mut files,
+                    llvm.join("bin")
+                        .join(format!("{name}{}", env::consts::EXE_SUFFIX)),
+                )?;
+            }
+            collect_files(&llvm.join("lib"), &mut files, native_library_name)?;
         }
-        collect_files(&llvm.join("lib"), &mut files, native_library_name)?;
         let mut path_tools = vec![
             Cow::Borrowed("ar"),
             Cow::Borrowed("llvm-ar"),
@@ -327,6 +329,11 @@ impl Cangjie {
             Cow::Borrowed("libtool"),
             Cow::Borrowed("strip"),
         ];
+        if matches!(sdk.target.os, "darwin" | "ios") && sdk.host.os != "darwin" {
+            for major in (14..=30).rev() {
+                path_tools.push(Cow::Owned(format!("llvm-ar-{major}")));
+            }
+        }
         let mut toolchain_names = vec![
             Cow::Borrowed("ar"),
             Cow::Borrowed("llvm-ar"),
@@ -1046,7 +1053,7 @@ impl Arguments {
             Product::Static => format!("lib{stem}.a"),
             Product::Shared => format!("lib{stem}.{}", target.shared_extension()),
             Product::Macro => format!("lib-macro_{stem}.{}", target.shared_extension()),
-            Product::Object => format!("{stem}.o"),
+            Product::Object => format!("{stem}.{}", target.object_extension()),
             Product::Chir => format!("{name}.chir"),
             Product::Bitcode => format!("{stem}.bc"),
         };
@@ -1105,7 +1112,7 @@ impl Arguments {
                 outputs.push(FileObjectSource {
                     key: "wasm-js-exports".into(),
                     path: exports_path,
-                    optional: true,
+                    optional: false,
                 });
             }
         }
@@ -1415,6 +1422,10 @@ impl Target {
         })
     }
 
+    fn object_extension(&self) -> &'static str {
+        if self.os == "windows" { "obj" } else { "o" }
+    }
+
     fn shared_extension(&self) -> &'static str {
         match self.os {
             "windows" => "dll",
@@ -1520,13 +1531,17 @@ impl Sdk {
     }
 
     fn import_dirs(&self, args: &Arguments, cwd: &Path, env: &Environment) -> Vec<PathBuf> {
-        args.imports
+        let mut dirs: Vec<PathBuf> = args
+            .imports
             .iter()
             .map(|path| cwd.join(path))
             .chain([cwd.to_owned()])
             .chain(env_paths(env, "CANGJIE_PATH", cwd))
-            .chain(self.module_dirs())
-            .collect()
+            .collect();
+        if !args.freestanding {
+            dirs.extend(self.module_dirs());
+        }
+        dirs
     }
 
     fn native_inputs(
@@ -2009,28 +2024,38 @@ fn resolve_cjo_with_host_fallback(
     name: &str,
     directories: &[PathBuf],
     host_module_dir: Option<&Path>,
-) -> Result<Option<PathBuf>> {
+    allow_host_fallback: bool,
+    allow_std_macro_host_fallback: bool,
+) -> Result<Option<(PathBuf, bool)>> {
     if let Some(path) = resolve_cjo(name, directories)? {
-        return Ok(Some(path));
+        return Ok(Some((path, false)));
     }
     if let Some(host_dir) = host_module_dir
-        && is_std_macro_package(name)
+        && (allow_host_fallback || (allow_std_macro_host_fallback && is_std_macro_package(name)))
+        && let Some(path) = resolve_cjo(name, &[host_dir.to_owned()])?
     {
-        return resolve_cjo(name, &[host_dir.to_owned()]);
+        return Ok(Some((path, true)));
     }
     Ok(None)
 }
 
 #[cfg(test)]
 fn candidate_cjos(package: &Package, directories: &[PathBuf]) -> Result<BTreeMap<String, PathBuf>> {
-    candidate_cjos_with_host(package, directories, None)
+    Ok(
+        candidate_cjos_with_host(package, directories, None, false, false)?
+            .into_iter()
+            .map(|(name, (path, _))| (name, path))
+            .collect(),
+    )
 }
 
 fn candidate_cjos_with_host(
     package: &Package,
     directories: &[PathBuf],
     host_module_dir: Option<&Path>,
-) -> Result<BTreeMap<String, PathBuf>> {
+    allow_host_fallback: bool,
+    allow_std_macro_host_fallback: bool,
+) -> Result<BTreeMap<String, (PathBuf, bool)>> {
     let local = canonical_package_name(&package.package)?;
     let mut dependencies = BTreeMap::new();
     'dependencies: for dependency in &package.dependencies {
@@ -2039,9 +2064,14 @@ fn candidate_cjos_with_host(
             if name == local || dependencies.contains_key(name.as_ref()) {
                 continue 'dependencies;
             }
-            if let Some(path) = resolve_cjo_with_host_fallback(&name, directories, host_module_dir)?
-            {
-                dependencies.insert(name.into_owned(), path);
+            if let Some(resolved) = resolve_cjo_with_host_fallback(
+                &name,
+                directories,
+                host_module_dir,
+                allow_host_fallback,
+                allow_std_macro_host_fallback,
+            )? {
+                dependencies.insert(name.into_owned(), resolved);
                 continue 'dependencies;
             }
         }
@@ -2053,44 +2083,67 @@ fn candidate_cjos_with_host(
             if key == local || dependencies.contains_key(key.as_ref()) {
                 continue;
             }
-            let path = resolve_cjo_with_host_fallback(&key, directories, host_module_dir)?
-                .with_context(|| format!("unresolved Cangjie standard dependency {name}"))?;
-            dependencies.insert(key.into_owned(), path);
+            let resolved = resolve_cjo_with_host_fallback(
+                &key,
+                directories,
+                host_module_dir,
+                allow_host_fallback,
+                allow_std_macro_host_fallback,
+            )?
+            .with_context(|| format!("unresolved Cangjie standard dependency {name}"))?;
+            dependencies.insert(key.into_owned(), resolved);
         }
     }
     Ok(dependencies)
 }
 
-fn macro_library(name: &str, cjo: &Path, sdk: &Sdk) -> Result<PathBuf> {
+fn macro_library(
+    name: &str,
+    search: &[PathBuf],
+    sdk: &Sdk,
+    missing: &mut BTreeSet<PathBuf>,
+) -> Result<PathBuf> {
     let extension = sdk.host.shared_extension();
     let (package, org) = package_name(name)?;
-    let path = if org.is_none()
-        && let Some(name) = package.strip_prefix("std.")
+    if org.is_none()
+        && is_std_macro_package(name)
+        && let Some(suffix) = package.strip_prefix("std.")
     {
-        let file = format!("libcangjie-std-{name}.{extension}");
-        let primary = sdk
-            .home
+        let path = sdk
+            .compiler_root
             .join("runtime/lib")
             .join(&sdk.host.tuple)
-            .join(&file);
-        if is_file(&primary)? {
-            primary
-        } else {
-            sdk.compiler_root
-                .join("runtime/lib")
-                .join(&sdk.host.tuple)
-                .join(file)
+            .join(format!("libcangjie-std-{suffix}.{extension}"));
+        if !is_file(&path)? {
+            bail!("unresolved Cangjie macro library {}", path.display());
         }
-    } else {
-        cjo.with_file_name(format!(
-            "lib-macro_{}.{extension}",
-            package_stem(package, org)
-        ))
-    };
-    if !is_file(&path)? {
-        bail!("unresolved Cangjie macro library {}", path.display());
+        return Ok(path);
     }
-    Ok(path)
+    let lib_name = format!("lib-macro_{}.{extension}", package_stem(package, org));
+    let module = package_stem(package.split('.').next().unwrap(), org);
+    // Search nested `<module>/lib-macro_<pkg>.<ext>` across searchPath first, then flat
+    // `lib-macro_<pkg>.<ext>` across searchPath, matching cjc's MacroCallResolve.
+    for candidate in [
+        Path::new(module.as_ref()).join(&lib_name),
+        PathBuf::from(&lib_name),
+    ] {
+        for directory in search {
+            let path = directory.join(&candidate);
+            match fs::symlink_metadata(&path) {
+                Ok(_) => {
+                    if !is_file(&path)? {
+                        bail!("Cangjie macro library is not a file: {}", path.display());
+                    }
+                    return Ok(path);
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    missing.insert(path);
+                }
+                Err(err) => return Err(err.into()),
+            }
+        }
+    }
+    bail!("unresolved Cangjie macro library {lib_name}");
 }
 
 fn macro_native_inputs(
@@ -2130,6 +2183,7 @@ fn macro_native_inputs(
     }
 
     let loader_paths = env_paths(env, "LD_LIBRARY_PATH", cwd);
+    let compiler_runtime = sdk.compiler_root.join("runtime/lib").join(&sdk.host.tuple);
     let sdk_runtime = sdk.home.join("runtime/lib").join(&sdk.host.tuple);
     let system_paths = sdk.host.linux_system_dirs();
     let mut pending = macros.into_iter().collect::<Vec<_>>();
@@ -2181,7 +2235,10 @@ fn macro_native_inputs(
                 bail!("unsupported dynamic dependency in {}", path.display());
             }
         }
-        search.push(sdk_runtime.clone());
+        search.push(compiler_runtime.clone());
+        if sdk_runtime != compiler_runtime {
+            search.push(sdk_runtime.clone());
+        }
         search.extend(system_paths.iter().cloned());
         for entry in &dynamic {
             if entry.tag != object::elf::DT_NEEDED {
@@ -2360,34 +2417,63 @@ impl Hasher {
 
         let outputs = self.args.output_files(&package, &sdk.target, cwd)?;
         let forbidden_sidecars = self.args.forbidden_sidecars(&outputs, &sdk.target);
+        let mut missing_inputs = BTreeSet::new();
+        for sidecar in &forbidden_sidecars {
+            match fs::symlink_metadata(sidecar) {
+                Ok(_) => {
+                    return Err(cannot_cache(
+                        "Cangjie unsupported sidecar output",
+                        format!("Cangjie sidecar path already exists: {}", sidecar.display()),
+                    ));
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    missing_inputs.insert(sidecar.clone());
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
         let package_key = canonical_package_name(&package.package)?.into_owned();
         let mut search = sdk.import_dirs(&self.args, cwd, env);
-        let host_module_dir = sdk
-            .is_cross()
+        let host_module_dir = (sdk.is_cross() && !self.args.freestanding)
             .then(|| sdk.host_module_dir())
             .filter(|dir| dir.is_dir());
-        let mut pending = candidate_cjos_with_host(&package, &search, host_module_dir.as_deref())?;
+        let allow_std_macro_host_fallback = !package.is_macro;
+        let mut pending: BTreeMap<String, (PathBuf, bool, bool)> = candidate_cjos_with_host(
+            &package,
+            &search,
+            host_module_dir.as_deref(),
+            false,
+            allow_std_macro_host_fallback,
+        )?
+        .into_iter()
+        .map(|(name, (path, from_host))| (name, (path, from_host, from_host)))
+        .collect();
         if self.args.test || self.args.test_only {
             for name in [
                 "std.unittest",
                 "std.unittest.mock",
                 "std.unittest.testmacro",
             ] {
-                let path =
-                    resolve_cjo_with_host_fallback(name, &search, host_module_dir.as_deref())?
-                        .with_context(|| format!("unresolved test dependency {name}"))?;
-                pending.insert(name.to_owned(), path);
+                let (path, from_host) = resolve_cjo_with_host_fallback(
+                    name,
+                    &search,
+                    host_module_dir.as_deref(),
+                    false,
+                    allow_std_macro_host_fallback,
+                )?
+                .with_context(|| format!("unresolved test dependency {name}"))?;
+                pending.insert(name.to_owned(), (path, from_host, from_host));
             }
         }
         if self.args.test_only {
             let path = resolve_cjo(&package_key, &search)?
                 .context("missing production .cjo for --test-only")?;
-            pending.insert(package_key.clone(), path);
+            pending.insert(package_key.clone(), (path, false, false));
         }
 
         let mut dependencies = BTreeMap::new();
         let mut macros = BTreeSet::new();
-        while let Some((name, path)) = pending.pop_first() {
+        while let Some((name, (path, from_host, allow_host_fallback))) = pending.pop_first() {
             if dependencies.contains_key(&name) {
                 continue;
             }
@@ -2421,13 +2507,27 @@ impl Hasher {
                 );
             }
             if dependency.is_macro {
-                macros.insert(macro_library(&name, &path, &sdk)?);
+                macros.insert(macro_library(&name, &search, &sdk, &mut missing_inputs)?);
             }
-            pending.extend(candidate_cjos_with_host(
+            let child_allow_host_fallback = allow_host_fallback
+                || from_host
+                || (allow_std_macro_host_fallback && dependency.is_macro);
+            for (dep_name, (dep_path, dep_from_host)) in candidate_cjos_with_host(
                 &dependency,
                 &search,
                 host_module_dir.as_deref(),
-            )?);
+                child_allow_host_fallback,
+                allow_std_macro_host_fallback,
+            )? {
+                if dependencies.contains_key(&dep_name) {
+                    continue;
+                }
+                let dep_allow = child_allow_host_fallback || dep_from_host;
+                pending
+                    .entry(dep_name)
+                    .and_modify(|existing| existing.2 |= dep_allow)
+                    .or_insert((dep_path, dep_from_host, dep_allow));
+            }
             dependencies.insert(name, (path, file_digest, dependency.is_macro));
         }
 
@@ -2467,7 +2567,6 @@ impl Hasher {
                 stamps.insert(path.clone(), file_stamp(&path)?);
                 inputs.push((args.key_path(&path, &cwd), digest_file(&path)?));
             }
-            let mut missing_inputs = BTreeSet::new();
             for dir in &args.cfg_dirs {
                 let path = cwd.join(dir).join("cfg.toml");
                 if is_file(&path)? != stamps.contains_key(&path) {
@@ -4969,10 +5068,15 @@ mod test {
                 (
                     "wasm-js-exports",
                     cwd.join("libbuild.leaf.a.wasm-js-exports").as_path(),
-                    true
+                    false
                 ),
                 ("interface", cwd.join("build.leaf.cjo").as_path(), false),
             ]
+        );
+        assert!(
+            prepared
+                .missing_inputs
+                .contains(&cwd.join("libbuild.leaf.a.providers"))
         );
 
         let mut hasher = Hasher {
@@ -5018,7 +5122,27 @@ mod test {
 
         // If a package produces a .providers/ directory, refuse to cache an incomplete bundle.
         fs::create_dir(cwd.join("libbuild.leaf.a.providers")).unwrap();
+        assert!(!result.compilation.cache_inputs_unchanged());
         assert!(!result.compilation.validate_local_outputs(&ok_output));
+
+        // Pre-existing .providers/ on disk must also block serving a cache hit so local cjc cleans it.
+        let creator = new_creator();
+        next_command_calls(&creator, |_| {
+            Ok(MockChild::new(exit_status(0), LEAF_SCAN, ""))
+        });
+        let blocked = compiler
+            .prepare_arguments(
+                &args(&options),
+                cwd,
+                &[],
+                &creator,
+                &tokio::runtime::Handle::current(),
+            )
+            .await;
+        assert!(matches!(
+            blocked,
+            CompilerArguments::CannotCache("Cangjie unsupported sidecar output", None)
+        ));
     }
 
     #[tokio::test]
@@ -5132,6 +5256,7 @@ mod test {
                 .key]);
         for (flag, in_scan) in [
             ("--wasm-threads", false),
+            ("--wasm-async", false),
             ("--wasm-tail-call", false),
             ("--wasm-relaxed-simd", false),
             ("--wasm-jspi", false),
@@ -5244,5 +5369,486 @@ mod test {
             .unwrap();
         assert!(prepared.inputs.contains_key(&host_macro_cjo));
         assert!(prepared.inputs.contains_key(&host_macro_so));
+    }
+
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    #[tokio::test]
+    async fn std_macro_dso_resolves_from_compiler_root_and_restricts_to_std_macro_packages() {
+        use std::io::Write;
+
+        let (dir, compiler) = fixture();
+        let cwd = dir.path();
+        fs::write(cwd.join("pkg/a.cj"), b"package build.leaf").unwrap();
+
+        let alt_home = cwd.join("alt-home");
+        fs::create_dir_all(alt_home.join("modules/linux_x86_64_cjnative/std")).unwrap();
+        fs::create_dir_all(alt_home.join("modules/darwin_aarch64_cjnative/std")).unwrap();
+        fs::create_dir_all(alt_home.join("runtime/lib/linux_x86_64_cjnative")).unwrap();
+
+        let deriving_cjo = alt_home.join("modules/linux_x86_64_cjnative/std/std.deriving.cjo");
+        fs::write(&deriving_cjo, b"deriving-cjo").unwrap();
+
+        let compiler_dso = cwd.join("runtime/lib/linux_x86_64_cjnative/libcangjie-std-deriving.so");
+        let home_dso =
+            alt_home.join("runtime/lib/linux_x86_64_cjnative/libcangjie-std-deriving.so");
+        fs::copy(env::current_exe().unwrap(), &compiler_dso).unwrap();
+        fs::copy(env::current_exe().unwrap(), &home_dso).unwrap();
+        fs::OpenOptions::new()
+            .append(true)
+            .open(&home_dso)
+            .unwrap()
+            .write_all(b"home-initial")
+            .unwrap();
+
+        let env = vec![(
+            OsString::from("CANGJIE_HOME"),
+            alt_home.as_os_str().to_owned(),
+        )];
+        let cross_options = [
+            "-p",
+            "pkg",
+            "--output-type=staticlib",
+            "--target=aarch64-apple-darwin",
+        ];
+        let native_options = ["-p", "pkg", "--output-type=staticlib"];
+        let root_scan = r#"{"package":"build.leaf","isMacro":false,"dependencies":[],"std-dependencies":[{"std.deriving":[]}],"product":true}"#;
+        let mut macro_desc = package_scan(LEAF_SCAN.as_bytes()).unwrap();
+        macro_desc.package = "std.deriving".into();
+        macro_desc.is_macro = true;
+
+        for opts in [&cross_options[..], &native_options[..]] {
+            let sdk = Sdk::new(&compiler, &parse(opts, cwd), cwd, &env).unwrap();
+            let fp = compiler.fingerprint(&sdk, &[], &[], &[]).unwrap();
+            compiler.scans.lock().unwrap().insert(
+                (fp, digest_file(&deriving_cjo).unwrap()),
+                macro_desc.clone(),
+            );
+        }
+
+        // Cross-compile isolates target native_inputs from host runtime/lib, proving macro_library
+        // resolves strictly from compiler_root/runtime/lib/<host.tuple>, not CANGJIE_HOME.
+        let first = prepare_with_scan(&compiler, cwd, &cross_options, &env, root_scan)
+            .await
+            .unwrap();
+        assert!(first.inputs.contains_key(&compiler_dso));
+        assert!(!first.inputs.contains_key(&home_dso));
+
+        fs::OpenOptions::new()
+            .append(true)
+            .open(&home_dso)
+            .unwrap()
+            .write_all(b"home-edited")
+            .unwrap();
+        let after_home_edit = prepare_with_scan(&compiler, cwd, &cross_options, &env, root_scan)
+            .await
+            .unwrap();
+        assert_eq!(first.key, after_home_edit.key);
+
+        let native_before = prepare_with_scan(&compiler, cwd, &native_options, &env, root_scan)
+            .await
+            .unwrap();
+        assert!(native_before.inputs.contains_key(&compiler_dso));
+
+        fs::OpenOptions::new()
+            .append(true)
+            .open(&compiler_dso)
+            .unwrap()
+            .write_all(b"compiler-edited")
+            .unwrap();
+        let after_compiler_edit =
+            prepare_with_scan(&compiler, cwd, &cross_options, &env, root_scan)
+                .await
+                .unwrap();
+        assert_ne!(first.key, after_compiler_edit.key);
+
+        let native_after = prepare_with_scan(&compiler, cwd, &native_options, &env, root_scan)
+            .await
+            .unwrap();
+        assert_ne!(native_before.key, native_after.key);
+
+        // Non-std-macro `std.*` packages must use `lib-macro_<pkg>.so` on searchPath, not runtime/lib.
+        let custom_cjo = cwd.join("import/std.custom.cjo");
+        fs::write(&custom_cjo, b"custom-std-macro-cjo").unwrap();
+        let wrong_runtime_so =
+            cwd.join("runtime/lib/linux_x86_64_cjnative/libcangjie-std-custom.so");
+        fs::copy(env::current_exe().unwrap(), &wrong_runtime_so).unwrap();
+        let custom_opts = [
+            "-p",
+            "pkg",
+            "--output-type=staticlib",
+            "--target=aarch64-apple-darwin",
+            "--import-path=import",
+        ];
+        let custom_root = r#"{"package":"build.leaf","isMacro":false,"dependencies":[{"package":"std.custom"}],"std-dependencies":[],"product":true}"#;
+        let mut custom_desc = package_scan(LEAF_SCAN.as_bytes()).unwrap();
+        custom_desc.package = "std.custom".into();
+        custom_desc.is_macro = true;
+        let sdk = Sdk::new(&compiler, &parse(&custom_opts, cwd), cwd, &env).unwrap();
+        let fp = compiler.fingerprint(&sdk, &[], &[], &[]).unwrap();
+        compiler
+            .scans
+            .lock()
+            .unwrap()
+            .insert((fp, digest_file(&custom_cjo).unwrap()), custom_desc.clone());
+        // Without import/lib-macro_std.custom.so, must NOT resolve wrong_runtime_so.
+        assert!(
+            prepare_with_scan(&compiler, cwd, &custom_opts, &env, custom_root)
+                .await
+                .is_err()
+        );
+        let right_user_so = cwd.join("import/lib-macro_std.custom.so");
+        fs::copy(env::current_exe().unwrap(), &right_user_so).unwrap();
+        let resolved_custom = prepare_with_scan(&compiler, cwd, &custom_opts, &env, custom_root)
+            .await
+            .unwrap();
+        assert!(resolved_custom.inputs.contains_key(&right_user_so));
+        assert!(!resolved_custom.inputs.contains_key(&wrong_runtime_so));
+    }
+
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    #[tokio::test]
+    async fn user_macro_dso_searches_import_paths_in_order_and_tracks_missing_higher_priority() {
+        use std::io::Write;
+
+        let (dir, compiler) = fixture();
+        let cwd = dir.path();
+        fs::write(cwd.join("pkg/a.cj"), b"package build.leaf").unwrap();
+        fs::create_dir_all(cwd.join("dir1")).unwrap();
+        fs::create_dir_all(cwd.join("dir2/foo")).unwrap();
+
+        let cjo = cwd.join("dir2/foo.mac.cjo");
+        fs::write(&cjo, b"foo-mac-cjo").unwrap();
+        let dso_dir2 = cwd.join("dir2/lib-macro_foo.mac.so");
+        fs::copy(env::current_exe().unwrap(), &dso_dir2).unwrap();
+
+        let options = [
+            "-p",
+            "pkg",
+            "--output-type=staticlib",
+            "--import-path=dir1",
+            "--import-path=dir2",
+        ];
+        let root_scan = r#"{"package":"build.leaf","isMacro":false,"dependencies":[{"package":"foo.mac"}],"std-dependencies":[],"product":true}"#;
+        let mut mac_desc = package_scan(LEAF_SCAN.as_bytes()).unwrap();
+        mac_desc.package = "foo.mac".into();
+        mac_desc.is_macro = true;
+
+        let sdk = Sdk::new(&compiler, &parse(&options, cwd), cwd, &[]).unwrap();
+        let fp = compiler.fingerprint(&sdk, &[], &[], &[]).unwrap();
+        compiler
+            .scans
+            .lock()
+            .unwrap()
+            .insert((fp, digest_file(&cjo).unwrap()), mac_desc);
+
+        // When only dir2 has the DSO, dir1's higher-priority flat candidate is tracked as missing.
+        let from_dir2 = prepare_with_scan(&compiler, cwd, &options, &[], root_scan)
+            .await
+            .unwrap();
+        assert!(from_dir2.inputs.contains_key(&dso_dir2));
+        let dso_dir1 = cwd.join("dir1/lib-macro_foo.mac.so");
+        assert!(from_dir2.missing_inputs.contains(&dso_dir1));
+
+        // Creating dir1/lib-macro_foo.mac.so invalidates the previous resolution and takes precedence.
+        fs::copy(env::current_exe().unwrap(), &dso_dir1).unwrap();
+        assert!(!inputs_unchanged(
+            &from_dir2.inputs,
+            &from_dir2.missing_inputs
+        ));
+        let from_dir1 = prepare_with_scan(&compiler, cwd, &options, &[], root_scan)
+            .await
+            .unwrap();
+        assert!(from_dir1.inputs.contains_key(&dso_dir1));
+        assert!(!from_dir1.inputs.contains_key(&dso_dir2));
+
+        // Editing dir2's shadowed DSO does not change the key; editing dir1's active DSO does.
+        fs::OpenOptions::new()
+            .append(true)
+            .open(&dso_dir2)
+            .unwrap()
+            .write_all(b"stale-dir2-edit")
+            .unwrap();
+        let after_dir2_edit = prepare_with_scan(&compiler, cwd, &options, &[], root_scan)
+            .await
+            .unwrap();
+        assert_eq!(from_dir1.key, after_dir2_edit.key);
+
+        fs::OpenOptions::new()
+            .append(true)
+            .open(&dso_dir1)
+            .unwrap()
+            .write_all(b"active-dir1-edit")
+            .unwrap();
+        let after_dir1_edit = prepare_with_scan(&compiler, cwd, &options, &[], root_scan)
+            .await
+            .unwrap();
+        assert_ne!(from_dir1.key, after_dir1_edit.key);
+
+        // Nested `<module>/lib-macro_<pkg>.so` in dir2 beats flat `lib-macro_<pkg>.so` in dir1.
+        let nested_dir2 = cwd.join("dir2/foo/lib-macro_foo.mac.so");
+        assert!(after_dir1_edit.missing_inputs.contains(&nested_dir2));
+        fs::copy(env::current_exe().unwrap(), &nested_dir2).unwrap();
+        assert!(!inputs_unchanged(
+            &after_dir1_edit.inputs,
+            &after_dir1_edit.missing_inputs
+        ));
+        let from_nested = prepare_with_scan(&compiler, cwd, &options, &[], root_scan)
+            .await
+            .unwrap();
+        assert!(from_nested.inputs.contains_key(&nested_dir2));
+        assert!(!from_nested.inputs.contains_key(&dso_dir1));
+    }
+
+    #[test]
+    fn predicts_windows_object_extension_as_obj() {
+        let (dir, _) = fixture();
+        let cwd = dir.path();
+        fs::create_dir_all(cwd.join("modules/windows_x86_64_cjnative")).unwrap();
+        fs::create_dir_all(cwd.join("modules/darwin_aarch64_cjnative")).unwrap();
+        fs::create_dir_all(cwd.join("modules/wasm32_wasip2_cjnative")).unwrap();
+        let package = package_scan(ROOT_SCAN.as_bytes()).unwrap();
+        let parsed = parse(&["-p", "pkg", "--output-type=obj"], cwd);
+
+        let win = Target::new("x86_64-w64-mingw32", cwd).unwrap();
+        let win_outputs = parsed
+            .output_files(&package, &win, cwd)
+            .unwrap()
+            .into_iter()
+            .map(|o| o.path.strip_prefix(cwd).unwrap().to_owned())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            win_outputs,
+            [
+                PathBuf::from("build.app.obj"),
+                PathBuf::from("build.app.cjo")
+            ]
+        );
+
+        for triple in [
+            "x86_64-unknown-linux-gnu",
+            "aarch64-apple-darwin",
+            "wasm32-unknown-wasip2",
+        ] {
+            let target = Target::new(triple, cwd).unwrap();
+            let outputs = parsed
+                .output_files(&package, &target, cwd)
+                .unwrap()
+                .into_iter()
+                .map(|o| o.path.strip_prefix(cwd).unwrap().to_owned())
+                .collect::<Vec<_>>();
+            assert_eq!(
+                outputs,
+                [PathBuf::from("build.app.o"), PathBuf::from("build.app.cjo")],
+                "{triple}"
+            );
+        }
+    }
+
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    #[tokio::test]
+    async fn cross_compilation_resolves_transitive_host_macro_subgraphs_and_isolates_freestanding()
+    {
+        let (dir, compiler) = fixture();
+        let cwd = dir.path();
+        fs::write(cwd.join("pkg/a.cj"), b"package build.leaf").unwrap();
+        fs::create_dir_all(cwd.join("modules/darwin_aarch64_cjnative/std")).unwrap();
+        fs::create_dir_all(cwd.join("modules/linux_x86_64_cjnative/std")).unwrap();
+        fs::create_dir_all(cwd.join("user_macros")).unwrap();
+
+        let target_core = cwd.join("modules/darwin_aarch64_cjnative/std/std.core.cjo");
+        let host_deriving = cwd.join("modules/linux_x86_64_cjnative/std/std.deriving.cjo");
+        let host_deriving_impl =
+            cwd.join("modules/linux_x86_64_cjnative/std/std.deriving.impl.cjo");
+        let host_ast = cwd.join("modules/linux_x86_64_cjnative/std/std.ast.cjo");
+        let host_process = cwd.join("modules/linux_x86_64_cjnative/std/std.process.cjo");
+        let user_mac = cwd.join("user_macros/user.mac.cjo");
+        let user_helper = cwd.join("user_macros/user.helper.cjo");
+        for (path, body) in [
+            (&target_core, b"target-core".as_slice()),
+            (&host_deriving, b"host-deriving"),
+            (&host_deriving_impl, b"host-deriving-impl"),
+            (&host_ast, b"host-ast"),
+            (&host_process, b"host-process"),
+            (&user_mac, b"user-mac"),
+            (&user_helper, b"user-helper"),
+        ] {
+            fs::write(path, body).unwrap();
+        }
+        let host_deriving_so =
+            cwd.join("runtime/lib/linux_x86_64_cjnative/libcangjie-std-deriving.so");
+        let user_mac_so = cwd.join("user_macros/lib-macro_user.mac.so");
+        fs::copy(env::current_exe().unwrap(), &host_deriving_so).unwrap();
+        fs::copy(env::current_exe().unwrap(), &user_mac_so).unwrap();
+
+        let options = [
+            "-p",
+            "pkg",
+            "--output-type=staticlib",
+            "--target=aarch64-apple-darwin",
+            "--import-path=user_macros",
+        ];
+        let sdk = Sdk::new(&compiler, &parse(&options, cwd), cwd, &[]).unwrap();
+        let fp = compiler.fingerprint(&sdk, &[], &[], &[]).unwrap();
+        let insert_scan = |path: &Path, json: &str| {
+            compiler.scans.lock().unwrap().insert(
+                (fp.clone(), digest_file(path).unwrap()),
+                package_scan(json.as_bytes()).unwrap(),
+            );
+        };
+        insert_scan(
+            &target_core,
+            r#"{"package":"std.core","isMacro":false,"dependencies":[],"std-dependencies":[],"product":true}"#,
+        );
+        insert_scan(
+            &host_deriving,
+            r#"{"package":"std.deriving","isMacro":true,"dependencies":[],"std-dependencies":[{"std.deriving.impl":["std.ast"]}],"product":true}"#,
+        );
+        insert_scan(
+            &host_deriving_impl,
+            r#"{"package":"std.deriving.impl","isMacro":false,"dependencies":[],"std-dependencies":[{"std.ast":["std.core"]}],"product":true}"#,
+        );
+        insert_scan(
+            &host_ast,
+            r#"{"package":"std.ast","isMacro":false,"dependencies":[],"std-dependencies":[{"std.core":[]}],"product":true}"#,
+        );
+        insert_scan(
+            &host_process,
+            r#"{"package":"std.process","isMacro":false,"dependencies":[],"std-dependencies":[{"std.core":[]}],"product":true}"#,
+        );
+        insert_scan(
+            &user_mac,
+            r#"{"package":"user.mac","isMacro":true,"dependencies":[{"package":"user.helper"}],"std-dependencies":[{"std.process":[]}],"product":true}"#,
+        );
+        insert_scan(
+            &user_helper,
+            r#"{"package":"user.helper","isMacro":false,"dependencies":[],"std-dependencies":[{"std.ast":[]}],"product":true}"#,
+        );
+
+        // 1. std.deriving -> std.deriving.impl -> std.ast resolves transitively from host modules.
+        let deriving_root = r#"{"package":"build.leaf","isMacro":false,"dependencies":[],"std-dependencies":[{"std.deriving":[]}],"product":true}"#;
+        let prepared = prepare_with_scan(&compiler, cwd, &options, &[], deriving_root)
+            .await
+            .unwrap();
+        for path in [
+            &host_deriving,
+            &host_deriving_impl,
+            &host_ast,
+            &target_core,
+            &host_deriving_so,
+        ] {
+            assert!(prepared.inputs.contains_key(path), "{}", path.display());
+        }
+
+        // 2. user.mac -> user.helper -> std.ast and user.mac -> std.process resolve via host fallback.
+        let user_root = r#"{"package":"build.leaf","isMacro":false,"dependencies":[{"package":"user.mac"}],"std-dependencies":[],"product":true}"#;
+        let user_prepared = prepare_with_scan(&compiler, cwd, &options, &[], user_root)
+            .await
+            .unwrap();
+        for path in [
+            &user_mac,
+            &user_helper,
+            &host_ast,
+            &host_process,
+            &target_core,
+            &user_mac_so,
+        ] {
+            assert!(
+                user_prepared.inputs.contains_key(path),
+                "{}",
+                path.display()
+            );
+        }
+
+        // 3. Direct non-macro import of host-only std.ast must NOT fall back to host modules.
+        let direct_ast_root = r#"{"package":"build.leaf","isMacro":false,"dependencies":[],"std-dependencies":[{"std.ast":[]}],"product":true}"#;
+        assert!(
+            prepare_with_scan(&compiler, cwd, &options, &[], direct_ast_root)
+                .await
+                .is_err()
+        );
+
+        // 4. --freestanding omits modules/<target> and disables host fallback.
+        let freestanding_opts = [
+            "-p",
+            "pkg",
+            "--output-type=staticlib",
+            "--freestanding",
+            "--target=aarch64-apple-darwin",
+        ];
+        let freestanding_core = r#"{"package":"build.leaf","isMacro":false,"dependencies":[],"std-dependencies":[{"std.core":[]}],"product":true}"#;
+        assert!(
+            prepare_with_scan(&compiler, cwd, &freestanding_opts, &[], freestanding_core)
+                .await
+                .is_err()
+        );
+        assert!(
+            prepare_with_scan(&compiler, cwd, &freestanding_opts, &[], deriving_root)
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn macho_suffixed_llvm_ar_and_compiler_root_llvm_fallback_affect_keys() {
+        let (dir, compiler) = fixture();
+        let cwd = dir.path();
+        fs::write(cwd.join("pkg/a.cj"), b"package build.leaf").unwrap();
+        fs::create_dir_all(cwd.join("modules/darwin_aarch64_cjnative")).unwrap();
+
+        let write_exec = |path: &Path, body: &[u8]| {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, body).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+        };
+
+        // 1. MachO cross-compilation from Linux fingerprints suffixed `llvm-ar-19` on PATH.
+        let path_bin = cwd.join("path-bin");
+        let suffixed_ar = path_bin.join(format!("llvm-ar-19{}", env::consts::EXE_SUFFIX));
+        write_exec(&suffixed_ar, b"llvm-ar-19-v1");
+        let env = vec![(OsString::from("PATH"), path_bin.as_os_str().to_owned())];
+        let darwin_opts = [
+            "-p",
+            "pkg",
+            "--output-type=staticlib",
+            "--target=aarch64-apple-darwin",
+        ];
+        let first_ar = prepare_with_scan(&compiler, cwd, &darwin_opts, &env, LEAF_SCAN)
+            .await
+            .unwrap()
+            .key;
+        write_exec(&suffixed_ar, b"llvm-ar-19-v2");
+        let second_ar = prepare_with_scan(&compiler, cwd, &darwin_opts, &env, LEAF_SCAN)
+            .await
+            .unwrap()
+            .key;
+        assert_ne!(first_ar, second_ar);
+
+        // 2. When CANGJIE_HOME != compiler_root, fallback tools in compiler_root/third_party/llvm are hashed.
+        let alt_home = cwd.join("alt-home");
+        fs::create_dir_all(alt_home.join("modules/linux_x86_64_cjnative")).unwrap();
+        let compiler_opt = cwd.join(format!(
+            "third_party/llvm/bin/opt{}",
+            env::consts::EXE_SUFFIX
+        ));
+        write_exec(&compiler_opt, b"compiler-opt-v1");
+        let alt_env = vec![(
+            OsString::from("CANGJIE_HOME"),
+            alt_home.as_os_str().to_owned(),
+        )];
+        let native_opts = ["-p", "pkg", "--output-type=staticlib"];
+        let first_opt = prepare_with_scan(&compiler, cwd, &native_opts, &alt_env, LEAF_SCAN)
+            .await
+            .unwrap()
+            .key;
+        write_exec(&compiler_opt, b"compiler-opt-v2");
+        let second_opt = prepare_with_scan(&compiler, cwd, &native_opts, &alt_env, LEAF_SCAN)
+            .await
+            .unwrap()
+            .key;
+        assert_ne!(first_opt, second_opt);
     }
 }
